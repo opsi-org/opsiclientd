@@ -75,6 +75,21 @@ def test_webdav_mount_does_not_impersonate() -> None:
 	run_command.assert_called_once_with("opsi-script.exe", timeout=3600)
 
 
+def test_local_cache_starter_does_not_mount() -> None:
+	with (
+		patch.object(sys, "argv", starter_arguments("smb://localhost/noshare/opsi/cache/depot")),
+		patch("opsiclientd.actionprocessorstarter.logging_config"),
+		patch("opsiclientd.actionprocessorstarter.ServiceClient"),
+		patch("opsiclientd.actionprocessorstarter.System.Impersonate", create=True) as impersonate,
+		patch("opsiclientd.actionprocessorstarter.mount_network_share") as mount,
+		patch("opsiclientd.actionprocessorstarter.run_command") as run_command,
+	):
+		main()
+	mount.assert_not_called()
+	impersonate.assert_not_called()
+	run_command.assert_called_once_with("opsi-script.exe", timeout=3600)
+
+
 def test_failed_smb_mount_ends_impersonation() -> None:
 	impersonation = MagicMock()
 

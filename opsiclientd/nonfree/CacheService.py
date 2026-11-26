@@ -15,6 +15,8 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,7 +26,7 @@ from urllib.parse import urlparse
 from opsi.crypt.secret import SecretAlphabet, generate_secret
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import PackageContentFileEntryType, parse_package_content_file
-from opsi.opsi.service.model.object import LocalbootProduct, ProductOnClient
+from opsi.opsi.service.model.object import LocalbootProduct, Product, ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
 from opsi_legacy import System
@@ -107,6 +109,7 @@ class CacheService(threading.Thread):
 		threading.Thread.__init__(self, name="CacheService")
 		self._opsiclientd = opsiclientd
 		self._productCacheService: ProductCacheService | None = None
+		self._product_cache_service_init_lock = threading.Lock()
 		self._configCacheService: ConfigCacheService | None = None
 
 	@property
@@ -120,9 +123,10 @@ class CacheService(threading.Thread):
 			self._configCacheService.stop()
 
 	def initializeProductCacheService(self) -> None:
-		if not self._productCacheService:
-			self._productCacheService = ProductCacheService(self._opsiclientd)
-			self._productCacheService.start()
+		with self._product_cache_service_init_lock:
+			if not self._productCacheService:
+				self._productCacheService = ProductCacheService(self._opsiclientd)
+				self._productCacheService.start()
 
 	def initializeConfigCacheService(self) -> None:
 		if not self._configCacheService:
@@ -374,6 +378,13 @@ class CacheService(threading.Thread):
 		self.initializeProductCacheService()
 		assert self._productCacheService
 		return self._productCacheService.trimProductCache(needed_products=needed_products)
+
+	@contextmanager
+	def use_cached_login_products(self, products: list[Product]) -> Generator[None]:
+		self.initializeProductCacheService()
+		assert self._productCacheService
+		with self._productCacheService.use_cached_login_products(products):
+			yield
 
 
 class ConfigCacheServiceBackendExtension42(RPCProductDependencyMixin):
@@ -903,7 +914,7 @@ class ProductCacheService(threading.Thread):
 		self._working = False
 		self._state: dict[str, Any] = {}
 		self._cache_dir_sizes: dict[str, int] = {}
-		self._cache_dir_lock = threading.Lock()
+		self._cache_dir_lock = threading.RLock()
 		self.last_errors: list[Exception] = []
 
 		self._impersonation: System.Impersonate | None = None
@@ -938,6 +949,10 @@ class ProductCacheService(threading.Thread):
 		pcss = state.get("product_cache_service")
 		if pcss:
 			self._state = pcss
+		self._state.setdefault("cached_products", {})
+		for product_id, product_state in self._state.get("products", {}).items():
+			if product_state.get("completed") and not product_state.get("failure"):
+				self._state["cached_products"].setdefault(product_id, dict(product_state))
 
 		self.update_cache_dir_sizes(force=True)
 
@@ -1130,6 +1145,7 @@ class ProductCacheService(threading.Thread):
 					shutil.rmtree(product_cache_dir)
 				self._cache_dir_sizes = {}
 				self._state["products"] = {}
+				self._state["cached_products"] = {}
 				self._state["products_cached"] = False
 				state.set("product_cache_service", self._state)
 
@@ -1149,6 +1165,74 @@ class ProductCacheService(threading.Thread):
 		self._cache_products_requested = True
 		self._product_progress_observer = productProgressObserver
 		self._overall_progress_observer = overallProgressObserver
+
+	def _cached_product_metadata(self, product_id: str) -> dict[str, Any] | None:
+		metadata = self._state["cached_products"].get(product_id)
+		if not metadata:
+			return None
+		if "userLoginScript" not in metadata:
+			product_version = metadata.get("productVersion")
+			package_version = metadata.get("packageVersion")
+			if not product_version or not package_version:
+				return None
+			try:
+				products = self.service_client.product_getObjects(  # ty: ignore[unresolved-attribute]
+					id=product_id,
+					productVersion=product_version,
+					packageVersion=package_version,
+					attributes=["id", "productVersion", "packageVersion", "userLoginScript"],
+				)
+			except Exception as err:
+				logger.warning("Failed to get metadata for cached product '%s': %s", product_id, err)
+				return None
+			product = next(
+				(p for p in products if (p.id, p.productVersion, p.packageVersion) == (product_id, product_version, package_version)),
+				None,
+			)
+			if not product:
+				return None
+			metadata["userLoginScript"] = product.userLoginScript
+			state.set("product_cache_service", self._state)
+		return metadata
+
+	@contextmanager
+	def use_cached_login_products(self, products: list[Product]) -> Generator[None]:
+		with self._cache_dir_lock:
+			errors = []
+			for product in products:
+				metadata = self._cached_product_metadata(product.id)
+				if not metadata or not metadata.get("completed") or metadata.get("failure"):
+					errors.append(f"{product.id}: cache missing or incomplete")
+					continue
+				if (metadata.get("productVersion"), metadata.get("packageVersion")) != (product.productVersion, product.packageVersion):
+					errors.append(f"{product.id}: cached version does not match {product.productVersion}-{product.packageVersion}")
+					continue
+				if metadata.get("userLoginScript") != product.userLoginScript or not product.userLoginScript:
+					errors.append(f"{product.id}: cached login script does not match product metadata")
+					continue
+				product_dir = self._product_cache_dir / product.id
+				manifest = product_dir / f"{product.id}.files"
+				try:
+					entries = parse_package_content_file(manifest)
+					script = product.userLoginScript.replace("\\", "/")
+					script_path = product_dir / script
+					if not script_path.resolve().is_relative_to(self._product_cache_dir.resolve()) or not script_path.is_file():
+						raise ValueError(f"login script {script!r} is missing")
+					if not any(entry.filename.lower() == script.lower() for entry in entries):
+						raise ValueError(f"login script {script!r} is not in the package content file")
+					for entry in entries:
+						path = product_dir / entry.filename
+						if not path.resolve().is_relative_to(self._product_cache_dir.resolve()):
+							raise ValueError(f"invalid package path {entry.filename!r}")
+						if entry.type == PackageContentFileEntryType.FILE and (not path.is_file() or path.stat().st_size != entry.size):
+							raise ValueError(f"missing or incomplete file {entry.filename!r}")
+						if entry.type != PackageContentFileEntryType.FILE and not path.exists():
+							raise ValueError(f"missing package entry {entry.filename!r}")
+				except (OSError, ValueError) as err:
+					errors.append(f"{product.id}: {err}")
+			if errors:
+				raise ProductCacheException("Login products unavailable in product cache: " + "; ".join(errors))
+			yield
 
 	def trimProductCache(self, needed_products: list[str] | None = None) -> None:
 		cache_dir_size = self.get_cache_dir_size()
@@ -1184,6 +1268,7 @@ class ProductCacheService(threading.Thread):
 				product_id: str
 				size: int
 				mtime: float = 0.0
+				login_script: bool = False
 
 			deletable_products: list[DeletableProduct] = []
 			for product_cache_dir in self._product_cache_dir.iterdir():
@@ -1192,10 +1277,18 @@ class ProductCacheService(threading.Thread):
 				if base_product_id in needed_base_products:
 					logger.trace("Product '%s' is needed, skipping", product_id)
 					continue
+				login_script = False
+				if state.get("smart_cache_active", False):
+					metadata = self._cached_product_metadata(product_id)
+					if metadata is None or "userLoginScript" not in metadata:
+						logger.warning("Cannot determine login-script priority for cached product '%s', keeping it", product_id)
+						continue
+					login_script = bool(metadata["userLoginScript"])
 
 				deletable_product = DeletableProduct(
 					product_id=product_id,
 					size=self._cache_dir_sizes.get(product_id, 0),
+					login_script=login_script,
 				)
 				package_content_file = product_cache_dir / f"{product_id}.files"
 				if package_content_file.exists():
@@ -1223,7 +1316,7 @@ class ProductCacheService(threading.Thread):
 				return 0
 
 			# Sort deletable products by mtime (older first)
-			deletable_products.sort(key=lambda p: p.mtime)
+			deletable_products.sort(key=lambda p: (p.login_script, p.mtime))
 
 			freed_space = 0
 			while freed_space < needed_space:
@@ -1244,8 +1337,9 @@ class ProductCacheService(threading.Thread):
 					logger.warning("Product cache directory '%s' does not exist", delete_dir)
 				self._cache_dir_sizes.pop(delete_product.product_id, None)
 				freed_space += delete_product.size
-				if self._state["products"] and self._state["products"].pop(delete_product.product_id, None):
-					state.set("product_cache_service", self._state)
+				self._state.get("products", {}).pop(delete_product.product_id, None)
+				self._state["cached_products"].pop(delete_product.product_id, None)
+				state.set("product_cache_service", self._state)
 
 		logger.notice("%0.2f MB of product cache freed", freed_space / 1_000_000)
 		return freed_space
@@ -1493,12 +1587,23 @@ class ProductCacheService(threading.Thread):
 			if new_product_cache_dir.exists():
 				logger.info("Product cache dir '%s' already exists, deleting it before rename", new_product_cache_dir)
 				shutil.rmtree(new_product_cache_dir)
+			self._state["cached_products"].pop(product_id, None)
+			self._state["cached_products"].pop(new_product_id, None)
+			state.set("product_cache_service", self._state)
 
 			logger.info("Renaming product cache dir '%s' to '%s'", product_cache_dir, new_product_cache_dir)
 			product_cache_dir.rename(new_product_cache_dir)
 			self._cache_dir_sizes[new_product_id] = self._cache_dir_sizes.pop(product_id, 0)
 
 	def _cacheProduct(self, productId: str, neededProducts: list[str]) -> None:
+		with self._cache_dir_lock:
+			self._cacheProductLocked(productId, neededProducts)
+
+	def _cacheProductLocked(self, productId: str, neededProducts: list[str]) -> None:
+		self._state["cached_products"].pop(productId, None)
+		if productId in self._state.get("products", {}):
+			self._state["products"][productId]["completed"] = None
+		state.set("product_cache_service", self._state)
 		logger.notice(
 			"Caching product '%s' (max bandwidth: %s, dynamic bandwidth: %s)", productId, self._max_bandwidth, self._dynamic_andwidth
 		)
@@ -1520,7 +1625,7 @@ class ProductCacheService(threading.Thread):
 				raise RuntimeError(f"Product '{productId}' not found on depot '{masterDepotId}'")
 			product_version = f"{productOnDepots[0].productVersion}-{productOnDepots[0].packageVersion}"
 			products = self.service_client.product_getObjects(  # ty: ignore[missing-attribute]
-				attributes=["id", "productVersion", "packageVersion", "name"],
+				attributes=["id", "productVersion", "packageVersion", "name", "userLoginScript"],
 				id=productId,
 				productVersion=productOnDepots[0].productVersion,
 				packageVersion=productOnDepots[0].packageVersion,
@@ -1646,6 +1751,13 @@ class ProductCacheService(threading.Thread):
 			)
 			logger.notice("Product '%s' (%s) cached", productId, product_version)
 			self._setProductCacheState(productId, "completed", time.time())
+			self._state["cached_products"][productId] = {
+				"productVersion": products[0].productVersion,
+				"packageVersion": products[0].packageVersion,
+				"userLoginScript": products[0].userLoginScript,
+				"completed": time.time(),
+			}
+			state.set("product_cache_service", self._state)
 			self.update_cache_dir_sizes(product_id=productId, force=True)
 		except Exception as err:
 			logger.exception("Failed to cache product %s: %s", productId, err)

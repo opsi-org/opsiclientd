@@ -47,6 +47,12 @@ class State:
 		self._readStateFile()
 		self.set("shutdown_cancel_counter", 0)
 
+	def initialize(self) -> None:
+		# Setup may load state before the daemon starts; unlike start(), do not reset counters.
+		if self._stateFile is None:
+			self._stateFile = config.get("global", "state_file")
+			self._readStateFile()
+
 	def _readStateFile(self) -> None:
 		with self._stateLock:
 			try:
@@ -88,6 +94,8 @@ class State:
 			return self._state.get("product_cache_service", {}).get("products_cached", default)
 		if name == "config_cached":
 			return self._state.get("config_cache_service", {}).get("config_cached", default)
+		if name == "smart_cache_active":
+			return to_bool(self._state.get(name, False))
 		if "cancel_counter" in name:
 			return self._state.get(name, 0)
 		if name == "installation_pending":

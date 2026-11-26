@@ -7,10 +7,13 @@
 test_config
 """
 
+import json
 import logging
 import shutil
 import sys
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from opsi.logging import DEBUG, INFO, LOG_DEBUG, logger
@@ -21,6 +24,8 @@ from opsiclientd.Config import (
 	NoConfigOptionFoundException,
 	SectionNotFoundException,
 )
+from opsiclientd.Opsiclientd import Opsiclientd
+from opsiclientd.State import State
 
 from .utils import default_config  # noqa
 
@@ -57,6 +62,83 @@ def test_config_system_defaults_posix() -> None:
 def test_getting_unknown_option_fails() -> None:
 	with pytest.raises(NoConfigOptionFoundException):
 		config.get("global", "non_existing_option")
+
+
+def test_smart_cache_active_state_persists_in_state_file(tmp_path: Path) -> None:
+	config_file = tmp_path / "opsiclientd.conf"
+	config_file.write_text("[global]\n[cache_service]\nsmart_cache_active = false\n", encoding="utf-8")
+	state_file = tmp_path / "state.json"
+	state_file.write_text('{"existing": "preserved"}', encoding="utf-8")
+	state = State()
+	service = MagicMock()
+	service.configState_getValues.return_value = {"client.opsi.test": {"clientconfig.smart_cache": [True]}}
+	with (
+		patch.object(config, "_config", deepcopy(config._config)),
+		patch.object(config, "_config_file_mtime", 0.0),
+		patch.object(state, "_state", {}),
+		patch.object(state, "_stateFile", None),
+	):
+		config.set("global", "config_file", str(config_file))
+		config.set("global", "state_file", str(state_file))
+		config.set("global", "host_id", "client.opsi.test")
+		config.getFromService(service)
+		assert json.loads(state_file.read_text(encoding="utf-8"))["smart_cache_active"] is True
+		assert state.get("existing") == "preserved"
+		config.updateConfigFile(force=True)
+		content = config_file.read_text(encoding="utf-8")
+		assert not any(line.startswith("smart_cache_active =") for line in content.splitlines())
+		state._state = {}
+		state.start()
+		assert state.get("smart_cache_active", False) is True
+		service.configState_getValues.return_value = {"client.opsi.test": {"clientconfig.smart_cache": [False]}}
+		config.getFromService(service)
+		assert json.loads(state_file.read_text(encoding="utf-8"))["smart_cache_active"] is False
+
+
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_smart_cache_uses_clientconfig_service_state(tmp_path: Path, enabled: bool | None) -> None:
+	service = MagicMock()
+	states = {"opsiclientd.cache_service.smart_cache_active": [not enabled]}
+	if enabled is not None:
+		states["clientconfig.smart_cache"] = [enabled]
+	service.configState_getValues.return_value = {"client.opsi.test": states}
+	state = State()
+	with (
+		patch.object(config, "_config", deepcopy(config._config)),
+		patch.object(state, "_state", {}),
+		patch.object(state, "_stateFile", None),
+	):
+		config.set("global", "host_id", "client.opsi.test")
+		config.set("global", "state_file", str(tmp_path / "state.json"))
+		config.getFromService(service)
+		assert state.get("smart_cache_active", False) is bool(enabled)
+	service.configState_getValues.assert_called_once()
+	assert "clientconfig.smart_cache" in service.configState_getValues.call_args.kwargs["config_ids"]
+
+
+def test_startup_reads_configured_state_file(tmp_path: Path) -> None:
+	class StopStartup(BaseException):
+		pass
+
+	state_file = tmp_path / "configured-state.json"
+	state_file.write_text('{"smart_cache_active": true}', encoding="utf-8")
+	config_file = tmp_path / "opsiclientd.conf"
+	config_file.write_text(f"[global]\nstate_file = {state_file}\n", encoding="utf-8")
+	state = State()
+	with (
+		patch.object(config, "_config", deepcopy(config._config)),
+		patch.object(config, "_config_file_mtime", 0.0),
+		patch.object(state, "_state", {}),
+		patch.object(state, "_stateFile", None),
+		patch("opsiclientd.Opsiclientd.ensure_not_already_running"),
+		patch("opsiclientd.Opsiclientd.timeline.start", side_effect=StopStartup),
+	):
+		config.set("global", "config_file", str(config_file))
+		config.set("global", "state_file", str(tmp_path / "default-state.json"))
+		with pytest.raises(StopStartup):
+			Opsiclientd.__new__(Opsiclientd)._run()
+		assert state.get("smart_cache_active", False) is True
+		assert state._stateFile == str(state_file)
 
 
 def test_parser_accepts_log_file(monkeypatch: pytest.MonkeyPatch) -> None:
