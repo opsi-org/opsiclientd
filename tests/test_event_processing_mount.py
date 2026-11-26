@@ -132,7 +132,7 @@ def test_smart_login_run_actions_uses_local_cache_without_mount(tmp_path: Path, 
 		get_credentials.assert_not_called()
 		thread.updateActionProcessor.assert_called_once()
 		thread.opsiclientd.runCommandInSession.assert_called_once()
-		assert event_processing.config.get_depot_path() == f"{tmp_path}/depot"
+		assert Path(event_processing.config.get_depot_path()) == tmp_path / "depot"
 		assert event_processing.config.get("depot_server", "url").startswith("smb://localhost/")
 		if windows:
 			assert "smb://localhost/" in thread.opsiclientd.runCommandInSession.call_args.kwargs["command"]
