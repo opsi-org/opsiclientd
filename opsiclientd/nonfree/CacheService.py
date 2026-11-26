@@ -1176,7 +1176,7 @@ class ProductCacheService(threading.Thread):
 			if not product_version or not package_version:
 				return None
 			try:
-				products = self.service_client.product_getObjects(  # ty: ignore[unresolved-attribute]
+				products = self.service_client.product_getObjects(  # ty: ignore[missing-attribute]
 					id=product_id,
 					productVersion=product_version,
 					packageVersion=package_version,
