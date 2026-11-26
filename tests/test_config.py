@@ -138,7 +138,8 @@ def test_startup_reads_configured_state_file(tmp_path: Path) -> None:
 		with pytest.raises(StopStartup):
 			Opsiclientd.__new__(Opsiclientd)._run()
 		assert state.get("smart_cache_active", False) is True
-		assert state._stateFile == str(state_file)
+		assert state._stateFile is not None
+		assert Path(state._stateFile) == state_file
 
 
 def test_parser_accepts_log_file(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -185,7 +185,8 @@ def test_smart_login_updates_action_processor_from_cache(tmp_path: Path) -> None
 		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service),
 	):
 		thread.updateActionProcessor()
-	thread.updateActionProcessorOld.assert_called_once_with(str(tmp_path / "depot" / "opsi-winst" / "files" / "opsi-winst"))
+	thread.updateActionProcessorOld.assert_called_once()
+	assert Path(thread.updateActionProcessorOld.call_args.args[0]) == tmp_path / "depot" / "opsi-winst" / "files" / "opsi-winst"
 
 
 @pytest.mark.parametrize("use_cached_products", [False, True])
