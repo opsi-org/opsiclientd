@@ -192,6 +192,20 @@ def get_directory_size(path: str | Path) -> int:
 	return total_size
 
 
+def truncate_log_data(data: str, max_size: int) -> str:
+	"""
+	Truncate `data` to not be longer than `max_size` chars, preferably at a line start.
+	"""
+	data_length = len(data)
+	if data_length <= max_size:
+		return data
+
+	start = data.find("\n", data_length - max_size)
+	if start == -1:
+		start = data_length - max_size
+	return data[start:].lstrip()
+
+
 def get_mshotfix_package_name() -> str | None:
 	if not RUNNING_ON_WINDOWS:
 		return None

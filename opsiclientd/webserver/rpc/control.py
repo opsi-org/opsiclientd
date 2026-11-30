@@ -43,7 +43,6 @@ from opsi.system.file.temp import TempDir
 from opsi.system.info import is_windows
 from opsi.system.session import get_display_sessions
 from opsi_legacy import System
-from opsi_legacy.Util.Log import truncateLogData
 
 from opsiclientd import __version__
 from opsiclientd.Config import OPSI_SETUP_USER_NAME
@@ -53,6 +52,7 @@ from opsiclientd.Events.Utilities.Generators import getEventGenerator, getEventG
 from opsiclientd.Localization import _, get_translation_info
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, download_from_depot
 from opsiclientd.Timeline import Timeline
+from opsiclientd.utils import truncate_log_data
 from opsiclientd.webserver.rpc.interface import Interface
 
 if is_windows():
@@ -357,7 +357,7 @@ class ControlInterface(PipeControlInterface):
 			raise
 
 		if maxSize > 0:
-			return truncateLogData(data, maxSize)
+			return truncate_log_data(data, maxSize)
 
 		return data
 

@@ -48,3 +48,20 @@ def test_get_registry_value_native_view(
 def test_get_registry_value_invalid_view(mocked_winreg: SimpleNamespace) -> None:
 	with pytest.raises(ValueError, match="registry_view must be 32, 64 or None"):
 		utils.get_registry_value("sub-key", "name", registry_view=16)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize(
+	("data", "max_size", "expected"),
+	[
+		("line1\nline2\nline3", 100, "line1\nline2\nline3"),
+		("line1\nline2\nline3", 17, "line1\nline2\nline3"),
+		# Truncated at the next line start
+		("line1\nline2\nline3", 12, "line2\nline3"),
+		("line1\nline2\nline3", 5, "line3"),
+		# No line break in the remaining part
+		("abcdefghij", 4, "ghij"),
+		("", 4, ""),
+	],
+)
+def test_truncate_log_data(data: str, max_size: int, expected: str) -> None:
+	assert utils.truncate_log_data(data, max_size) == expected
