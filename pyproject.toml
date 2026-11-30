@@ -28,6 +28,7 @@ dependencies = [
 	"cryptography>=50.0.0",
 	"pyzsync>=1.2.6",
 	"distro>=1.5; platform_system == 'Linux'",
+	"python-pam>=2.0; platform_system == 'Linux'",
 	"macholib>=1.14; platform_system == 'Darwin'",
 	"pywin32>=308; platform_system == 'Windows'",
 	"pywinpty>=3.0; platform_system == 'Windows'",

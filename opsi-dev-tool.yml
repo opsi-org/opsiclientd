@@ -48,11 +48,10 @@ pyinstaller:
       - pywintypes
       - win32api
       - win32timezone
-      - opsi_legacy.Backend.Manager.Authentication.NT
+      - win32net
+      - win32security
     linux:
-      - opsi_legacy.Backend.Manager.Authentication.PAM
-    darwin:
-      - opsi_legacy.Backend.Manager.Authentication.PAM
+      - pam
   collect_submodules:
     - uvicorn
     - websockets

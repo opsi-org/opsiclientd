@@ -19,15 +19,14 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from opsi.exception import BackendAuthenticationError, BackendPermissionDeniedError
 from opsi.logging import TRACE, get_logger, secret_filter
-from opsi.system.info import is_linux, is_windows
 from opsi.time import unix_timestamp
-from opsi_legacy.Backend.Manager.Authentication import AuthenticationModule
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
 
 from opsiclientd import __version__
 from opsiclientd.Config import Config
+from opsiclientd.webserver.application.authentication import AuthenticationModule, get_authentication_module
 
 SESSION_COOKIE_NAME = "opsiclientd-session"
 SESSION_COOKIE_ATTRIBUTES = ("SameSite=Strict", "Secure")
@@ -135,15 +134,7 @@ class BaseMiddleware:
 		self._app = app
 		self._sessions: dict[str, Session] = {}
 		self._auth_failures: dict[str, list[int]] = {}
-		self._auth_module: AuthenticationModule | None = None
-		if is_linux():
-			import opsi_legacy.Backend.Manager.Authentication.PAM
-
-			self._auth_module = opsi_legacy.Backend.Manager.Authentication.PAM.PAMAuthentication()
-		elif is_windows():
-			import opsi_legacy.Backend.Manager.Authentication.NT
-
-			self._auth_module = opsi_legacy.Backend.Manager.Authentication.NT.NTAuthentication("S-1-5-32-544")
+		self._auth_module: AuthenticationModule | None = get_authentication_module()
 
 	@staticmethod
 	def get_client_address(scope: Scope) -> tuple[str, int]:
