@@ -10,7 +10,6 @@ opsiclientd.nonfree.CacheService
 
 from __future__ import annotations
 
-import collections
 import os
 import shutil
 import threading
@@ -24,24 +23,21 @@ from urllib.parse import urlparse
 from opsi.crypt.secret import SecretAlphabet, generate_secret
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import PackageContentFileEntryType, parse_package_content_file
-from opsi.opsi.service.model.object import LocalbootProduct, ProductOnClient
+from opsi.opsi.service.model.object import ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
 from opsi_legacy import System
-from opsi_legacy.Backend.Backend import Backend, ExtendedConfigDataBackend
-from opsi_legacy.Backend.BackendManager import BackendExtender
-from opsi_legacy.Backend.SQLite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsi_legacy.Util.Message import ProgressSubjectProxy
 from opsi_legacy.Util.Repository import Repository, RepositoryError, getRepository
-from packaging import version
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
 from opsiclientd.Events.Utilities.Generators import getEventGenerators
 from opsiclientd.Events.Windows.WinRT import WinRTNetworkStatusMonitor
+from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
+from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsiclientd.nonfree.CacheBackend import ClientCacheBackend, add_products_from_setup_after_install
 from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
-from opsiclientd.nonfree.RPCProductDependencyMixin import RPCProductDependencyMixin
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient
 from opsiclientd.State import State
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_WINDOWS
@@ -198,12 +194,12 @@ class CacheService(threading.Thread):
 		assert self._configCacheService
 		return bool(not self._configCacheService.isWorking() and self._configCacheService.getState().get("config_cached", False))
 
-	def getConfigBackend(self) -> Backend:
+	def getConfigBackend(self) -> CacheServiceRPC:
 		self.initializeConfigCacheService()
 		assert self._configCacheService
 		return self._configCacheService.getConfigBackend()
 
-	def getConfigModifications(self) -> dict[str, Any]:
+	def getConfigModifications(self) -> list[dict[str, Any]]:
 		self.initializeConfigCacheService()
 		assert self._configCacheService
 		return self._configCacheService._backendTracker.getModifications()
@@ -376,118 +372,6 @@ class CacheService(threading.Thread):
 		return self._productCacheService.trimProductCache(needed_products=needed_products)
 
 
-class ConfigCacheServiceBackendExtension42(RPCProductDependencyMixin):
-	def accessControl_authenticated(self) -> bool:
-		return True
-
-
-class ConfigCacheServiceBackendExtension43(RPCProductDependencyMixin):
-	def accessControl_authenticated(self) -> bool:
-		return True
-
-	def productOnClient_getActionGroups(self, clientId: str) -> list[dict[str, Any]]:
-		"""
-		Get product action groups of action requests set for a client.
-		"""
-		product_on_clients = self.productOnClient_getObjects(clientId=clientId)  # ty: ignore[missing-attribute]
-
-		action_groups: list[dict] = []
-		for group in self.get_product_action_groups(product_on_clients).get(clientId, []):
-			group.product_on_clients = [  # ty: ignore[invalid-assignment]
-				poc.to_hash() for poc in group.product_on_clients if poc.actionRequest and poc.actionRequest != "none"
-			]
-			if group.product_on_clients:
-				group.dependencies = {  # ty: ignore[invalid-assignment]
-					product_id: [d.to_hash() for d in dep] for product_id, dep in group.dependencies.items()
-				}
-				action_groups.append(group)  # ty: ignore[invalid-argument-type]
-
-		return action_groups
-
-	def productOnClient_generateSequence(self, productOnClients: list[ProductOnClient]) -> list[ProductOnClient]:
-		"""
-		Takes a list of ProductOnClient objects.
-		Returns the same list of in the order in which the actions must be processed.
-		Please also check if `productOnClient_addDependencies` is more suitable.
-		"""
-		product_ids_by_client_id: dict[str, list[str]] = collections.defaultdict(list)
-		for poc in productOnClients:
-			product_ids_by_client_id[poc.clientId].append(poc.productId)
-
-		return [
-			poc
-			for group in self.get_product_action_groups(productOnClients).values()
-			for g in group
-			for poc in g.product_on_clients
-			if poc.productId in product_ids_by_client_id.get(poc.clientId, [])
-		]
-
-	def productOnClient_getObjectsWithSequence(
-		self,
-		attributes: list[str] | None = None,
-		**filter: Any,
-	) -> list[ProductOnClient]:
-		"""
-		Like productOnClient_getObjects, but return objects in order and with attribute actionSequence set.
-		Will not add dependent ProductOnClients!
-		If attributes are passed and `actionSequence` is not included in the list of attributes,
-		the method behaves like `productOnClient_getObjects` (which is faster).
-		"""
-		if attributes and "actionSequence" not in attributes:
-			return self.productOnClient_getObjects(attributes, **filter)  # ty: ignore[missing-attribute]
-
-		product_on_clients = self.productOnClient_getObjects(attributes, **filter)  # ty: ignore[missing-attribute]
-		action_requests = {(poc.clientId, poc.productId): poc.actionRequest for poc in product_on_clients}
-		product_on_clients = self.productOnClient_generateSequence(product_on_clients)
-		for poc in product_on_clients:
-			if action_request := action_requests.get((poc.clientId, poc.productId)):
-				poc.actionRequest = action_request
-				if not poc.actionRequest or poc.actionRequest == "none":
-					poc.actionSequence = -1
-		return product_on_clients
-
-	def getProductOrdering(self, depotId: str, sortAlgorithm: str | None = None) -> dict[str, list]:
-		if sortAlgorithm and sortAlgorithm != "algorithm1":
-			raise ValueError(f"Invalid sort algorithm {sortAlgorithm!r}")
-
-		products_by_id_and_version: dict[tuple[str, str, str], LocalbootProduct] = {}
-		for product in self.product_getObjects(type="LocalbootProduct"):  # ty: ignore[missing-attribute]
-			products_by_id_and_version[(product.id, product.productVersion, product.packageVersion)] = product
-
-		product_ids = []
-		product_on_clients = []
-		for product_on_depot in self.productOnDepot_getObjects(depotId=depotId, productType="LocalbootProduct"):  # ty: ignore[missing-attribute]
-			product = products_by_id_and_version.get(
-				(product_on_depot.productId, product_on_depot.productVersion, product_on_depot.packageVersion)
-			)
-			if not product:
-				continue
-
-			product_ids.append(product.id)
-
-			for action in ("setup", "always", "once", "custom", "uninstall"):
-				if getattr(product, f"{action}Script"):
-					product_on_clients.append(
-						ProductOnClient(
-							productId=product_on_depot.productId,
-							productType=product_on_depot.productType,
-							clientId=depotId,
-							installationStatus="not_installed",
-							actionRequest=action,
-						)
-					)
-					break
-
-		product_ids.sort()
-		sorted_ids = [
-			poc.productId
-			for actions in self.get_product_action_groups(product_on_clients).values()
-			for a in actions
-			for poc in a.product_on_clients
-		]
-		return {"not_sorted": product_ids, "sorted": sorted_ids}
-
-
 def init_from_service(service_client: ServiceClient) -> None:
 	try:
 		info = service_client.backend_getLicensingInfo(licenses=False, legacy_modules=False, dates=False)  # ty: ignore[missing-attribute]
@@ -517,7 +401,7 @@ class ConfigCacheService(threading.Thread):
 			threading.Thread.__init__(self, name="ConfigCacheService")
 			self.opsiclientd = opsiclientd
 
-			self._configBackend: Backend | None = None
+			self._configBackend: CacheServiceRPC | None = None
 			self._configCacheDir = os.path.join(config.get("cache_service", "storage_dir"), "config")
 			self._opsiPasswdFile = os.path.join(self._configCacheDir, "cached_passwd")
 			self._auditHardwareConfigFile = os.path.join(self._configCacheDir, "cached_opsihwaudit.json")
@@ -583,30 +467,14 @@ class ConfigCacheService(threading.Thread):
 			**backendArgs,
 		)
 
-		self._createConfigBackend()
+		self._configBackend = CacheServiceRPC(self._cacheBackend)
 
 		self._backendTracker = SQLiteObjectBackendModificationTracker(
 			database=os.path.join(self._configCacheDir, "tracker.sqlite"), lastModificationOnly=True
 		)
 		self._cacheBackend.addBackendChangeListener(self._backendTracker)
 
-	def _createConfigBackend(self) -> None:
-		extension_class: type[ConfigCacheServiceBackendExtension43 | ConfigCacheServiceBackendExtension42] = (
-			ConfigCacheServiceBackendExtension43
-		)
-		server_version = version.parse(self._state.get("server_version", "4.3.0.0"))
-		if server_version < version.parse("4.3"):
-			extension_class = ConfigCacheServiceBackendExtension42
-		logger.notice("Using extension class %r for server version %s", extension_class, server_version)
-
-		self._configBackend = BackendExtender(
-			backend=ExtendedConfigDataBackend(configDataBackend=self._cacheBackend),
-			extensionClass=extension_class,
-			extensionConfigDir=config.get("cache_service", "extension_config_dir"),
-			extensionReplaceMethods=False,
-		)
-
-	def getConfigBackend(self) -> Backend:
+	def getConfigBackend(self) -> CacheServiceRPC:
 		assert self._configBackend
 		return self._configBackend
 
@@ -829,7 +697,6 @@ class ConfigCacheService(threading.Thread):
 					with sync_completed_lock:
 						self._state["config_cached"] = True
 						state.set("config_cache_service", self._state)
-						self._createConfigBackend()
 						timeline.setEventEnd(eventId)
 						# IDEA: only fire sync_completed if pending action requests?
 						for eventGenerator in getEventGenerators(generatorClass=SyncCompletedEventGenerator):

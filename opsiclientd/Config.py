@@ -226,7 +226,6 @@ class Config:
 				"product_cache_max_size": 100_000_000_000,
 				"min_free_disk_space": 5_000_000_000,
 				"pause_on_metered": False,
-				"extension_config_dir": "",
 				"include_product_group_ids": [],
 				"exclude_product_group_ids": [],
 				"sync_products_with_actions_only": True,
@@ -358,8 +357,6 @@ class Config:
 		for key in list(self._config):
 			if key in defaultToApply:
 				self._config[key].update(defaultToApply[key])
-
-		self._config["cache_service"]["extension_config_dir"] = os.path.join(baseDir, "opsiclientd", "extend.d")
 
 		if sys.platform == "win32":
 			systemDrive = System.getSystemDrive()

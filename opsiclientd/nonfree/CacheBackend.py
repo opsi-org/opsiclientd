@@ -24,6 +24,7 @@ from opsi.opsi.service.model.object import (
 	Config,
 	ConfigState,
 	LicenseOnClient,
+	OpsiClient,
 	ProductOnClient,
 	ProductPropertyState,
 	get_ident_attributes,
@@ -31,16 +32,15 @@ from opsi.opsi.service.model.object import (
 	serialize,
 )
 from opsi.opsi.service.model.type import to_host_id
-from opsi_legacy.Backend.Backend import (
-	Backend,
-	BackendModificationListener,
-	ConfigDataBackend,
-	ModificationTrackingBackend,
-)
-from opsi_legacy.Backend.Base.Extended import get_function_signature_and_args
-from opsi_legacy.Backend.Replicator import BackendReplicator
 
 from opsiclientd.Config import Config as OCDConfig
+from opsiclientd.nonfree.backend.base import (
+	Backend,
+	ConfigDataBackend,
+	ModificationTrackingBackend,
+	get_function_signature_and_args,
+)
+from opsiclientd.nonfree.backend.replicator import BackendReplicator
 from opsiclientd.OpsiService import ServiceClient
 
 __all__ = ["ClientCacheBackend"]
@@ -76,6 +76,7 @@ def add_products_from_setup_after_install(products: list[str], service_client: S
 class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 	def __init__(self, **kwargs: Any) -> None:
 		ConfigDataBackend.__init__(self, **kwargs)
+		ModificationTrackingBackend.__init__(self)
 
 		self._masterBackend: ServiceClient | None = None
 		self._workBackend: ConfigDataBackend | None = None
@@ -85,7 +86,6 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		self._backendInfo: dict[str, Any] = {}
 		self._configValuesCacheFile: str | None = None
 		self._productPropertyValuesCacheFile: str | None = None
-		self._backendChangeListeners: list[BackendModificationListener] = []
 
 		for option, value in kwargs.items():
 			option = option.lower()
@@ -117,6 +117,11 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		self._workBackend._setContext(self)
 		self._backend = self._workBackend
 		self._createInstanceMethods()
+
+	@property
+	def clientId(self) -> str:
+		assert self._clientId
+		return self._clientId
 
 	@property
 	def depotId(self) -> str | None:
@@ -580,7 +585,7 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 
 		self._workBackend.backend_deleteBase()
 		self._workBackend.backend_createBase()
-		br = BackendReplicator(readBackend=cast(Backend, self._masterBackend), writeBackend=self._workBackend)
+		br = BackendReplicator(readBackend=self._masterBackend, writeBackend=self._workBackend)
 		assert self._clientId and self._depotId
 		br.replicate(
 			serverIds=[],
@@ -689,7 +694,9 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		if not clients:
 			raise BackendMissingDataError(f"Host '{self._clientId}' not found in replicated backend")
 
-		opsiHostKey = clients[0].getOpsiHostKey()
+		opsiHostKey = cast(OpsiClient, clients[0]).getOpsiHostKey()
+		if not opsiHostKey:
+			raise BackendMissingDataError(f"Host key of '{self._clientId}' not found in replicated backend")
 		if opsiHostKey != config.get("global", "opsi_host_key"):
 			logger.error(
 				"Host key '%s' from work backend does not match config global.opsi_host_key '%s'",

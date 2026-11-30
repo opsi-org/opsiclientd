@@ -321,8 +321,7 @@ def test_log_reader_start_position(tmp_path: Path) -> None:
 			assert lines == num_tail_records if log_lines > num_tail_records else log_lines
 
 
-def test_cache_service_interface(default_config: Config, tmp_path: Path) -> None:  # noqa
-	default_config.set("cache_service", "extension_config_dir", str(tmp_path))
+def test_cache_service_interface(default_config: Config) -> None:  # noqa
 	ocd = Opsiclientd()
 	with ocd.runCacheService(allow_fail=False):
 		backend = get_cache_service_interface(ocd)
@@ -335,8 +334,7 @@ def test_cache_service_interface(default_config: Config, tmp_path: Path) -> None
 		assert hasattr(backend, "config_getObjects")  # not explicitely added to interface
 
 
-def test_cache_service_jsonrpc(default_config: Config, tmp_path: Path, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
-	default_config.set("cache_service", "extension_config_dir", str(tmp_path))
+def test_cache_service_jsonrpc(default_config: Config, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
 	ocd = Opsiclientd()
 	with ocd.runCacheService(allow_fail=False), get_test_client(ocd) as client:
 		with pytest.raises(HTTPStatusError, match="401 Unauthorized"):

@@ -81,8 +81,6 @@ pyinstaller:
       dst: opsiclientd_data/locale/
     - src: opsiclientd_data/${PLATFORM_SYSTEM}/**
       dst: opsiclientd_data/
-    - src: opsiclientd_data/extend.d/*
-      dst: opsiclientd_data/extend.d/
   dirname: opsiclientd
   after_script:
     linux:

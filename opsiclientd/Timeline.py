@@ -36,9 +36,9 @@ from typing import Any, Self, cast
 
 from opsi.logging import get_logger
 from opsi.opsi.service.model.type import to_bool, to_int, to_opsi_timestamp, to_string
-from opsi_legacy.Backend.SQLite import SQLite
 
 from opsiclientd.Config import Config
+from opsiclientd.sqlite import SQLite
 
 config = Config()
 
@@ -231,7 +231,7 @@ class Timeline:
 			logger.notice("Deleting an recreating timeline database: %s", timelineDB)
 			os.remove(timelineDB)
 
-		self._sql = SQLite(database=timelineDB, databaseCharset="utf-8")
+		self._sql = SQLite(database=timelineDB)
 		with self._db_lock, self._sql.session() as session:
 			tables = self._sql.getTables(session)
 			if "EVENT" not in tables:
@@ -318,4 +318,4 @@ class Timeline:
 			return []
 
 		with self._db_lock, self._sql.session() as session:
-			return self._sql.getSet(session, "select * from EVENT")  # ty: ignore[invalid-explicit-return]
+			return self._sql.getSet(session, "select * from EVENT")

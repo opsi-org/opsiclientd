@@ -106,7 +106,7 @@ class Interface:
 				# protected / private
 				continue
 			if method_name == "get_product_action_groups":
-				# Not using no_export because BackendExtender would not add this method
+				# Public method of the RPCProductDependencyMixin which is not part of the interface
 				continue
 
 			self._interface[method_name] = get_method_interface(function)

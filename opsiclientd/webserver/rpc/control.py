@@ -20,7 +20,6 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -283,7 +282,7 @@ class ControlInterface(PipeControlInterface):
 	def cacheService_getProductCacheState(self) -> dict[str, Any]:
 		return self.opsiclientd.getCacheService().getProductCacheState()
 
-	def cacheService_getConfigModifications(self) -> dict[str, Any]:
+	def cacheService_getConfigModifications(self) -> list[dict[str, Any]]:
 		return self.opsiclientd.getCacheService().getConfigModifications()
 
 	def cacheService_deleteCache(self) -> str:
@@ -1126,17 +1125,9 @@ def get_control_interface(opsiclientd: Opsiclientd) -> ControlInterface:
 	return ControlInterface(opsiclientd)
 
 
-@lru_cache
-def get_cache_service_interface(opsiclientd: Opsiclientd) -> ControlInterface:
+def get_cache_service_interface(opsiclientd: Opsiclientd) -> Interface:
 	cache_service = opsiclientd.getCacheService()
 	if not cache_service:
 		raise RuntimeError("Cache service not running")
 
-	backend = cache_service.getConfigBackend()
-	backend._interface = {}  # ty: ignore[missing-attribute]
-	backend._interface_list = []  # ty: ignore[missing-attribute]
-	backend._create_interface = MethodType(Interface._create_interface, backend)  # ty: ignore[missing-attribute]
-	backend.get_interface = MethodType(Interface.get_interface, backend)  # ty: ignore[missing-attribute]
-	backend.get_method_interface = MethodType(Interface.get_method_interface, backend)  # ty: ignore[missing-attribute]
-	backend._create_interface()  # ty: ignore[missing-attribute]
-	return backend  # ty: ignore[invalid-explicit-return]
+	return cache_service.getConfigBackend()
