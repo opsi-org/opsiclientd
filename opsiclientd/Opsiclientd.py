@@ -40,7 +40,6 @@ from opsi.opsi.service.model.type import to_bool, to_string, to_string_lower
 from opsi.system.file.operation import get_link_target, link
 from opsi.system.session import LinuxDisplaySessionClass, WindowsDisplaySessionState, get_display_sessions
 from opsi_legacy import System
-from opsi_legacy.Util.Message import ChoiceSubject, MessageSubject
 
 from opsiclientd import Config, __version__, check_signature, config, notify_posix_terminals
 from opsiclientd.ControlPipe import ControlPipe, ControlPipeFactory
@@ -54,6 +53,7 @@ from opsiclientd.Events.Panic import PanicEvent
 from opsiclientd.Events.Utilities.Factories import EventGeneratorFactory
 from opsiclientd.Events.Utilities.Generators import createEventGenerators, getEventGenerators
 from opsiclientd.Localization import _, load_translation
+from opsiclientd.Message import ChoiceSubject, MessageSubject
 from opsiclientd.notification_server import NotificationServer
 from opsiclientd.OpsiService import PermanentServiceConnection
 from opsiclientd.setup import setup

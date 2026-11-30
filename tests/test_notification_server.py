@@ -11,8 +11,7 @@ import socket
 import time
 from threading import Thread
 
-from opsi_legacy.Util.Message import ChoiceSubject
-
+from opsiclientd.Message import ChoiceSubject
 from opsiclientd.notification_server import NotificationRPC, NotificationServer
 
 

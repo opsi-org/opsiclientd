@@ -33,7 +33,6 @@ from opsi.process import Process, ProcessError, run_command, run_script
 from opsi.system.environment import chdir
 from opsi.system.network import mount_network_share, unmount_network_share
 from opsi_legacy import System
-from opsi_legacy.Util.Message import ChoiceSubject, MessageSubject, MessageSubjectProxy, ProgressSubjectProxy
 
 from opsiclientd import __version__
 from opsiclientd.Config import Config
@@ -41,6 +40,7 @@ from opsiclientd.Events.SyncCompleted import SyncCompletedEvent
 from opsiclientd.Events.Utilities.Generators import reconfigureEventGenerators
 from opsiclientd.Exceptions import CanceledByUserError, ConfigurationError
 from opsiclientd.Localization import _
+from opsiclientd.Message import ChoiceSubject, MessageSubject, MessageSubjectProxy, ProgressSubjectProxy
 from opsiclientd.notification_server import NotificationServer
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient
 from opsiclientd.State import State

@@ -20,8 +20,9 @@ from opsi.logging import get_logger
 from opsi.opsi.package import PackageContentFileEntry, PackageContentFileEntryType, parse_package_content_file
 from opsi.opsi.service.model.type import to_string, to_string_list
 from opsi.system.environment import chdir
-from opsi_legacy.Util.Message import ProgressSubject
 from opsi_legacy.Util.Repository import Repository
+
+from opsiclientd.Message import ProgressSubject
 
 logger = get_logger()
 

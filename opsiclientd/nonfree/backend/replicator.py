@@ -16,8 +16,8 @@ from typing import Any
 from opsi.logging import get_logger
 from opsi.opsi.service.model import object as model
 from opsi.opsi.service.model.type import to_bool, to_list
-from opsi_legacy.Util.Message import ProgressSubject
 
+from opsiclientd.Message import ProgressSubject
 from opsiclientd.nonfree.backend.base import ConfigDataBackend
 
 __all__ = ("BackendReplicator",)

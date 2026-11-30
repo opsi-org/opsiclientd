@@ -27,13 +27,13 @@ from opsi.opsi.service.model.object import ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
 from opsi_legacy import System
-from opsi_legacy.Util.Message import ProgressSubjectProxy
 from opsi_legacy.Util.Repository import Repository, RepositoryError, getRepository
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
 from opsiclientd.Events.Utilities.Generators import getEventGenerators
 from opsiclientd.Events.Windows.WinRT import WinRTNetworkStatusMonitor
+from opsiclientd.Message import ProgressSubjectProxy
 from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
 from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsiclientd.nonfree.CacheBackend import ClientCacheBackend, add_products_from_setup_after_install
