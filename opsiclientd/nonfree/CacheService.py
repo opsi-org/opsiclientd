@@ -26,13 +26,13 @@ from opsi.opsi.package import PackageContentFileEntryType, parse_package_content
 from opsi.opsi.service.model.object import ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
-from opsi_legacy import System
 from opsi_legacy.Util.Repository import Repository, RepositoryError, getRepository
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
 from opsiclientd.Events.Utilities.Generators import getEventGenerators
 from opsiclientd.Events.Windows.WinRT import WinRTNetworkStatusMonitor
+from opsiclientd.impersonation import NetworkImpersonation
 from opsiclientd.Message import ProgressSubjectProxy
 from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
 from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
@@ -773,7 +773,7 @@ class ProductCacheService(threading.Thread):
 		self._cache_dir_lock = threading.Lock()
 		self.last_errors: list[Exception] = []
 
-		self._impersonation: System.Impersonate | None = None
+		self._impersonation: NetworkImpersonation | None = None
 		self._cache_products_requested = False
 		self._fire_sync_completed_event = True
 		self._waiting_for_transfer_slot = True
@@ -1329,8 +1329,8 @@ class ProductCacheService(threading.Thread):
 		(depotServerUsername, depotServerPassword) = config.getDepotserverCredentials(configService=self.service_client)
 		mount = True
 		if RUNNING_ON_WINDOWS:
-			self._impersonation = System.Impersonate(username=depotServerUsername, password=depotServerPassword)
-			self._impersonation.start(logonType="NEW_CREDENTIALS")
+			self._impersonation = NetworkImpersonation(username=depotServerUsername, password=depotServerPassword)
+			self._impersonation.start()
 			mount = False
 		mount_point = None
 		if RUNNING_ON_DARWIN:

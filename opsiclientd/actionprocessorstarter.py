@@ -17,9 +17,9 @@ from opsi.logging import LOG_NONE, get_logger, log_context, logging_config, secr
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.process import get_subprocess_environment, run_command
 from opsi.system.network import mount_network_share, unmount_network_share
-from opsi_legacy import System
 
 from opsiclientd import DEFAULT_FILE_LOG_FORMAT, DEFAULT_STDERR_LOG_FORMAT
+from opsiclientd.impersonation import NetworkImpersonation
 
 logger = get_logger()
 
@@ -121,10 +121,8 @@ def main() -> None:
 				set_status_message(service_client, session_id, _("Mounting depot share %s") % depot_remote_url)
 				if depot_url.scheme in ("smb", "cifs") and not no_impersonation:
 					logger.info("Impersonating network account '%s'", depot_server_username)
-					impersonation = System.Impersonate(
-						username=depot_server_username, password=depot_server_password, desktop=action_processor_desktop
-					)
-					impersonation.start(logonType="NEW_CREDENTIALS")
+					impersonation = NetworkImpersonation(username=depot_server_username, password=depot_server_password)
+					impersonation.start()
 				mount_network_share(
 					url=depot_remote_url, mount_point=depot_drive, username=depot_server_username, password=depot_server_password
 				)
@@ -136,8 +134,11 @@ def main() -> None:
 			if impersonation:
 				# Without an explicit environment the child inherits the raw environment block of this process,
 				# including duplicate (case-insensitive) names and the pyinstaller variables.
-				impersonation.runCommand(
-					action_processor_command, timeoutSeconds=int(action_processor_timeout), environment=get_subprocess_environment()
+				impersonation.run_command(
+					action_processor_command,
+					desktop=action_processor_desktop,
+					timeout=int(action_processor_timeout),
+					environment=get_subprocess_environment(),
 				)
 			else:
 				run_command(action_processor_command, timeout=int(action_processor_timeout))

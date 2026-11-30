@@ -33,13 +33,13 @@ from opsi.process import Process, ProcessError, run_command, run_script
 from opsi.system.environment import chdir
 from opsi.system.network import mount_network_share, unmount_network_share
 from opsi.system.session import lock_session, logoff_session
-from opsi_legacy import System
 
 from opsiclientd import __version__
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEvent
 from opsiclientd.Events.Utilities.Generators import reconfigureEventGenerators
 from opsiclientd.Exceptions import CanceledByUserError, ConfigurationError
+from opsiclientd.impersonation import NetworkImpersonation
 from opsiclientd.Localization import _
 from opsiclientd.Message import ChoiceSubject, MessageSubject, MessageSubjectProxy, ProgressSubjectProxy
 from opsiclientd.notification_server import NotificationServer
@@ -441,9 +441,9 @@ class EventProcessingThread(threading.Thread):
 				logger.info("Not an IP address '%s', using %s for depot mount: %s", depot_url_parsed.hostname, depot_server_url, error)
 		if RUNNING_ON_WINDOWS and depot_url_parsed.scheme in ("smb", "cifs"):
 			logger.info("Impersonating network account '%s'", mount_username)
-			self._depotShareImpersonation = System.Impersonate(username=mount_username, password=mount_password)
+			self._depotShareImpersonation = NetworkImpersonation(username=mount_username, password=mount_password)
 			try:
-				self._depotShareImpersonation.start(logonType="NEW_CREDENTIALS")
+				self._depotShareImpersonation.start()
 			except Exception:
 				self._depotShareImpersonation = None
 				raise

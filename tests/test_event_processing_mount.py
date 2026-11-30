@@ -30,8 +30,7 @@ def patch_windows_smb_mount(
 	stack.enter_context(patch.object(event_processing.config, "get", return_value="smb://depot.test.invalid/opsi_depot"))
 	stack.enter_context(patch.object(event_processing.config, "getDepotserverCredentials", return_value=("DOMAIN\\pcpatch", "password")))
 	stack.enter_context(patch.object(event_processing.config, "getDepotDrive", return_value="P:"))
-	stack.enter_context(patch.object(event_processing.System, "setRegistryValue", create=True))
-	impersonate = stack.enter_context(patch.object(event_processing.System, "Impersonate", return_value=impersonation, create=True))
+	impersonate = stack.enter_context(patch.object(event_processing, "NetworkImpersonation", return_value=impersonation))
 	mount_network_share = stack.enter_context(patch.object(event_processing, "mount_network_share", side_effect=mount_side_effect))
 	unmount_network_share = stack.enter_context(patch.object(event_processing, "unmount_network_share"))
 	return impersonate, mount_network_share, unmount_network_share
@@ -46,7 +45,7 @@ def test_windows_smb_mount_retains_impersonation_until_unmount() -> None:
 		thread.mountDepotShare()
 
 		impersonate.assert_called_once_with(username="DOMAIN\\pcpatch", password="password")
-		impersonation.start.assert_called_once_with(logonType="NEW_CREDENTIALS")
+		impersonation.start.assert_called_once_with()
 		mount_network_share.assert_called_once()
 		assert thread._depotShareMounted is True
 		assert thread._depotShareImpersonation is impersonation
