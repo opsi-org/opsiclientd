@@ -41,8 +41,7 @@ from opsi.opsi.service.model.type import to_bool, to_host_id, to_int, to_product
 from opsi.process import ProcessError, run_command, run_script
 from opsi.system.file.temp import TempDir
 from opsi.system.info import is_windows
-from opsi.system.session import get_display_sessions
-from opsi_legacy import System
+from opsi.system.session import get_display_sessions, lock_session, logoff_session
 
 from opsiclientd import __version__
 from opsiclientd.Config import OPSI_SETUP_USER_NAME
@@ -385,18 +384,18 @@ class ControlInterface(PipeControlInterface):
 		return proc.get_output_text()
 
 	def logoffSession(self, session_id: str | None = None, username: str | None = None) -> None:
-		System.logoffSession(session_id=session_id, username=username)
+		logoff_session(session_id=session_id, username=username)
 
 	def logoffCurrentUser(self) -> None:
 		logger.notice("rpc logoffCurrentUser: logging of current user now")
-		System.logoffCurrentUser()
+		logoff_session()
 
 	def lockSession(self, session_id: str | None = None, username: str | None = None) -> None:
-		System.lockSession(session_id=session_id, username=username)
+		lock_session(session_id=session_id, username=username)
 
 	def lockWorkstation(self) -> None:
 		logger.notice("rpc lockWorkstation: locking workstation now")
-		System.lockWorkstation()
+		lock_session()
 
 	def sendSAS(self) -> None:
 		logger.notice("rpc sendSAS: sending SAS")
@@ -595,7 +594,7 @@ class ControlInterface(PipeControlInterface):
 
 	def loginOpsiSetupUser(self, admin: bool = True, recreate_user: bool = False) -> None:
 		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
-			System.logoffSession(session_id)
+			logoff_session(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		self.opsiclientd.loginUser(socket.gethostname().upper(), user_info["name"], user_info["password"])
 
@@ -838,7 +837,7 @@ class ControlInterface(PipeControlInterface):
 		import win32security
 
 		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
-			System.logoffSession(session_id)
+			logoff_session(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		str_sid = win32security.ConvertSidToStringSid(user_info["user_sid"])
 
@@ -954,7 +953,7 @@ class ControlInterface(PipeControlInterface):
 							break
 				finally:
 					for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
-						System.logoffSession(session_id)
+						logoff_session(session_id)
 					if script.exists():
 						script.unlink()
 					if remove_user:

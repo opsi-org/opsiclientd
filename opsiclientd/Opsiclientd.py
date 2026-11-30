@@ -37,9 +37,9 @@ from opsi import __version__ as python_opsi_version
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import OpsiPackage
 from opsi.opsi.service.model.type import to_bool, to_string, to_string_lower
+from opsi.system import power
 from opsi.system.file.operation import get_link_target, link
 from opsi.system.session import LinuxDisplaySessionClass, WindowsDisplaySessionState, get_display_sessions
-from opsi_legacy import System
 
 from opsiclientd import Config, __version__, check_signature, config, notify_posix_terminals
 from opsiclientd.ControlPipe import ControlPipe, ControlPipeFactory
@@ -1023,7 +1023,7 @@ class Opsiclientd(EventListener, threading.Thread):
 				logger.debug(err)
 		self.clearRebootRequest()
 		notify_posix_terminals(f"Rebooting in {waitSeconds} seconds")
-		System.reboot(wait=waitSeconds)
+		power.reboot(wait=waitSeconds)
 
 	def shutdownMachine(self, waitSeconds: int = 3) -> None:
 		self._isShutdownTriggered = True
@@ -1034,7 +1034,7 @@ class Opsiclientd(EventListener, threading.Thread):
 				logger.debug(err)
 		self.clearShutdownRequest()
 		notify_posix_terminals(f"Shutdown in {waitSeconds} seconds")
-		System.shutdown(wait=waitSeconds)
+		power.shutdown(wait=waitSeconds)
 
 	def isRebootTriggered(self) -> bool:
 		return bool(self._isRebootTriggered)

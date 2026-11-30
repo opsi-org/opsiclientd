@@ -30,8 +30,8 @@ import win32security
 from opsi.logging import get_logger, secret_filter
 from opsi.opsi.service.model.type import to_bool
 from opsi.process import run_command, run_script
-from opsi.system.session import WindowsDisplaySessionProtocol, get_display_sessions
-from opsi_legacy import System
+from opsi.system import power
+from opsi.system.session import WindowsDisplaySessionProtocol, get_display_sessions, lock_session
 
 from opsiclientd import config
 from opsiclientd.Config import OPSI_SETUP_USER_NAME
@@ -315,7 +315,7 @@ class OpsiclientdNT(Opsiclientd):
 			if session.windows_protocol == WindowsDisplaySessionProtocol.CONSOLE and session.user:
 				desktop = self.getCurrentActiveDesktopName(session.id)
 				if desktop and desktop.lower() != "winlogon":
-					System.lockSession(session.id)
+					lock_session(session.id)
 				break
 
 		for seconds in range(20):
@@ -568,7 +568,7 @@ class ShutdownThread(threading.Thread):
 	def run(self) -> None:
 		while True:
 			try:
-				System.shutdown(0)
+				power.shutdown(0)
 				logger.notice("Shutdown initiated")
 				break
 			except Exception as err:
@@ -584,7 +584,7 @@ class RebootThread(threading.Thread):
 	def run(self) -> None:
 		while True:
 			try:
-				System.reboot(0)
+				power.reboot(0)
 				logger.notice("Reboot initiated")
 				break
 			except Exception as err:

@@ -65,7 +65,7 @@ def test_run_on_shutdown(trigger: str | None, via_rpc: bool, expected: bool) -> 
 	event_configs = {"on_shutdown": {"name": "on_shutdown", "active": True}}
 
 	with (
-		patch("opsiclientd.Opsiclientd.System") as system,
+		patch("opsiclientd.Opsiclientd.power") as power,
 		patch("opsiclientd.Opsiclientd.notify_posix_terminals"),
 		patch("opsiclientd.webserver.rpc.control.getEventConfigs", return_value=event_configs),
 		patch("opsiclientd.webserver.rpc.control.time.sleep"),
@@ -78,13 +78,13 @@ def test_run_on_shutdown(trigger: str | None, via_rpc: bool, expected: bool) -> 
 				control_interface.shutdown()
 			else:
 				ocd.shutdownMachine(0)
-			system.shutdown.assert_called_once()
+			power.shutdown.assert_called_once()
 		elif trigger == "reboot":
 			if via_rpc:
 				control_interface.reboot()
 			else:
 				ocd.rebootMachine(0)
-			system.reboot.assert_called_once()
+			power.reboot.assert_called_once()
 
 		assert control_interface.runOnShutdown() is expected
 		if expected:

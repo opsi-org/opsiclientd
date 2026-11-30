@@ -32,6 +32,7 @@ from opsi.opsi.service.model.type import to_int, to_string, to_string_list, to_s
 from opsi.process import Process, ProcessError, run_command, run_script
 from opsi.system.environment import chdir
 from opsi.system.network import mount_network_share, unmount_network_share
+from opsi.system.session import lock_session, logoff_session
 from opsi_legacy import System
 
 from opsiclientd import __version__
@@ -1949,10 +1950,10 @@ class EventProcessingThread(threading.Thread):
 					self.setStatusMessage(_("Processing event %s") % self.event.eventConfig.getName())
 
 					if self.event.eventConfig.logoffCurrentUser:
-						System.logoffCurrentUser()
+						logoff_session()
 						time.sleep(15)
 					elif self.event.eventConfig.lockWorkstation:
-						System.lockWorkstation()
+						lock_session()
 						time.sleep(15)
 
 					if self.should_cancel():
