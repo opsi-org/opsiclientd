@@ -18,13 +18,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 from urllib.parse import urlparse
 
 import netifaces
+from opsi.file.ini import INIFile
 from opsi.logging import LOG_NOTICE, get_logger, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
 from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
 from opsi.system.network import get_fqdn
 from opsi_legacy import System
-from opsi_legacy.Util.File import IniFile
 
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
 
@@ -568,21 +568,22 @@ class Config:
 		try:
 			self._config_file_mtime = os.path.getmtime(self.get("global", "config_file"))
 			# Read Config-File
-			config = IniFile(filename=self.get("global", "config_file"), raw=True).parse()
+			ini_file = INIFile(self.get("global", "config_file"))
+			ini_sections = ini_file.list_sections()
 
 			# Read log settings early
-			if config.has_section("global") and config.has_option("global", "log_level"):
-				self.set("global", "log_level", config.get("global", "log_level"))
+			for section in ini_sections:
+				if section.lower() == "global" and ini_file.has_option(section, "log_level"):
+					self.set("global", "log_level", ini_file.get_option(section, "log_level"))
 
-			for section in config.sections():
+			for section in ini_sections:
 				logger.debug("Processing section '%s' in config file: '%s'", section, self.get("global", "config_file"))
 
-				for option, value in config.items(section):
-					if section == "global" and option == "log_dir":
+				for option in ini_file.list_options(section):
+					if section.lower() == "global" and option.lower() == "log_dir":
 						continue  # Ingoring configured log_dir
 
-					option = option.lower()
-					self.set(section.lower(), option, value)
+					self.set(section.lower(), option.lower(), ini_file.get_option(section, option))
 		except Exception as err:
 			# An error occured while trying to read the config file
 			logger.error("Failed to read config file '%s': %s", self.get("global", "config_file"), err)
@@ -607,19 +608,19 @@ class Config:
 				return
 
 		try:
-			configFile = IniFile(filename=self.get("global", "config_file"), raw=True)
-			configFile.setKeepOrdering(True)
-			(config, comments) = configFile.parse(returnComments=True)
-			changed = False
+			ini_file = INIFile(self.get("global", "config_file"))
+			file_sections = {section.lower(): section for section in ini_file.list_sections()}
+			# Changes are collected first, the file is only written if something changed
+			set_options: list[tuple[str, str, str]] = []
+			remove_options: list[tuple[str, str]] = []
 			for section, values in self._config.items():
 				if not isinstance(values, dict):
 					continue
 				if section == "system":
 					continue
-				if not config.has_section(section):
+				file_section = file_sections.get(section, section)
+				if file_section not in ini_file.list_sections():
 					logger.debug("Config changed - new section: %s", section)
-					config.add_section(section)
-					changed = True
 
 				for option, value in values.items():
 					if (section == "global") and (option == "config_file"):
@@ -635,26 +636,31 @@ class Config:
 					if value.lower() in ("true", "false"):
 						value = value.lower()
 
-					if not config.has_option(section, option):
+					if not ini_file.has_option(file_section, option):
 						logger.debug("Config changed - new option: %s.%s = %s", section, option, value)
-						config.set(section, option, value)
-						changed = True
-					elif config.get(section, option) != value:
+						set_options.append((file_section, option, value))
+					elif ini_file.get_option(file_section, option) != value:
 						logger.debug(
-							"Config changed - changed value: %s.%s = %s => %s", section, option, config.get(section, option), value
+							"Config changed - changed value: %s.%s = %s => %s",
+							section,
+							option,
+							ini_file.get_option(file_section, option),
+							value,
 						)
-						config.set(section, option, value)
-						changed = True
+						set_options.append((file_section, option, value))
 
-				for option in config.options(section):
+				for option in ini_file.list_options(file_section):
 					if option not in values:
 						logger.info("Removing obsolete config option: %s.%s", section, option)
-						config.remove_option(section, option)
-						changed = True
+						remove_options.append((file_section, option))
 
-			if changed:
-				# Write back config file if changed
-				configFile.generate(config, comments=comments)
+			if set_options or remove_options:
+				# The file is written when leaving the context
+				with ini_file:
+					for file_section, option, value in set_options:
+						ini_file.set_option(file_section, option, value)
+					for file_section, option in remove_options:
+						ini_file.remove_option(file_section, option)
 				logger.notice("Config file '%s' written", self.get("global", "config_file"))
 				self._config_file_mtime = os.path.getmtime(self.get("global", "config_file"))
 			else:

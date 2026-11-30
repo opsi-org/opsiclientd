@@ -95,6 +95,49 @@ def test_update_config_file(tmp_path: Path, default_config: Config) -> None:  # 
 		config.set("global", "config_file", conf_file)
 
 
+def test_update_config_file_keeps_file_if_unchanged(tmp_path: Path, default_config: Config) -> None:  # noqa
+	conf_file = config.get("global", "config_file")
+	tmp_conf_file = tmp_path / "opsiclientd.conf"
+	shutil.copy(conf_file, tmp_conf_file)
+	config.set("global", "config_file", str(tmp_conf_file))
+	try:
+		config.updateConfigFile(force=True)
+		content = tmp_conf_file.read_text(encoding="utf-8")
+		mtime = tmp_conf_file.stat().st_mtime_ns
+
+		config.updateConfigFile()
+		assert tmp_conf_file.stat().st_mtime_ns == mtime
+		assert tmp_conf_file.read_text(encoding="utf-8") == content
+	finally:
+		config.set("global", "config_file", conf_file)
+
+
+def test_config_file_comments_and_case(tmp_path: Path, default_config: Config) -> None:  # noqa
+	conf_file = config.get("global", "config_file")
+	tmp_conf_file = tmp_path / "opsiclientd.conf"
+	tmp_conf_file.write_text(
+		"# top comment\n[Global]\n; comment of log_level\nLog_Level = 6\nlog_dir = /ignored\n\n[Event_Custom]\nActive = false\nmy_option = a=b\n",
+		encoding="utf-8",
+	)
+	config.set("global", "config_file", str(tmp_conf_file))
+	try:
+		config.readConfigFile()
+		assert config.get("global", "log_level") == 6
+		assert config.get("global", "log_dir") != "/ignored"
+		assert config.get("event_custom", "active") is False
+		assert config.get("event_custom", "my_option") == "a=b"
+
+		config.set("event_custom", "my_option", "changed")
+		config.updateConfigFile(force=True)
+		content = tmp_conf_file.read_text(encoding="utf-8")
+		assert content.startswith("# top comment\n[Global]\n; comment of log_level\nLog_Level = 6\n")
+		assert "[Event_Custom]" in content
+		assert "my_option = changed" in content
+		assert "[event_custom]" not in content
+	finally:
+		config.set("global", "config_file", conf_file)
+
+
 def test_set_logs_info_only_when_value_changes(default_config: Config) -> None:  # noqa
 	records: list[logging.LogRecord] = []
 
