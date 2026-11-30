@@ -346,7 +346,7 @@ class EventProcessingThread(threading.Thread):
 	def closeProcessWindows(self, processId: int) -> None:
 		try:
 			opsiclientd_rpc = config.get("opsiclientd_rpc", "command")
-			command = f'{opsiclientd_rpc} "exit(); System.closeProcessWindows(processId={processId})"'
+			command = f'{opsiclientd_rpc} "exit(); System.close_process_windows(process_id={processId})"'
 		except Exception as err:
 			raise RuntimeError(f"opsiclientd_rpc command not defined: {err}") from err
 

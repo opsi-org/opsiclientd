@@ -17,10 +17,12 @@ from opsi import __version__ as python_opsi_version
 from opsi.logging import LOG_DEBUG, LOG_NONE, get_logger, log_context, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, set_rpc_timeout
 
-# Do not remove this import, it's needed by using this module from CLI
-from opsi_legacy import System  # noqa
-
 from opsiclientd import DEFAULT_FILE_LOG_FORMAT, __version__
+
+if sys.platform == "win32":
+	# Do not remove this import, it's needed by using this module from CLI
+	# The rpc expressions executed by opsiclientd use it (see Opsiclientd.py and EventProcessing.py)
+	from opsiclientd.windows import system as System  # noqa: F401
 
 logger = get_logger()
 

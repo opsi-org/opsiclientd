@@ -65,3 +65,31 @@ def test_get_registry_value_invalid_view(mocked_winreg: SimpleNamespace) -> None
 )
 def test_truncate_log_data(data: str, max_size: int, expected: str) -> None:
 	assert utils.truncate_log_data(data, max_size) == expected
+
+
+def test_get_user_session_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+	sessions = [
+		SimpleNamespace(id="1", user="Admin"),
+		SimpleNamespace(id="2", user="opsisetupadmin"),
+		SimpleNamespace(id="3", user=None),
+		SimpleNamespace(id="4", user="OpsiSetupAdmin"),
+	]
+	monkeypatch.setattr(utils, "get_display_sessions", lambda **kwargs: sessions)
+	assert utils.get_user_session_ids("opsisetupadmin") == [2, 4]
+	assert utils.get_user_session_ids("DOMAIN\\opsisetupadmin") == [2, 4]
+	assert utils.get_user_session_ids("") == []
+
+
+def test_get_available_drive_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(utils, "RUNNING_ON_WINDOWS", True)
+	monkeypatch.setattr(utils, "win32api", SimpleNamespace(GetLogicalDriveStrings=lambda: "C:\\\0D:\\\0F:\\\0"), raising=False)
+	assert utils.get_available_drive_letter() == "e"
+	assert utils.get_available_drive_letter(start="F") == "g"
+	with pytest.raises(RuntimeError):
+		utils.get_available_drive_letter(start="c", end="d")
+
+
+def test_get_available_drive_letter_not_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(utils, "RUNNING_ON_WINDOWS", False)
+	with pytest.raises(RuntimeError):
+		utils.get_available_drive_letter()

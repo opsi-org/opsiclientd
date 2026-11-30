@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal
 
 from opsi.logging import get_logger
 from opsi.system.network import get_network_info
+from opsi.system.session import get_display_sessions
 
 from opsiclientd.Config import Config
 from opsiclientd.SystemCheck import RUNNING_ON_WINDOWS
@@ -25,6 +26,7 @@ from opsiclientd.SystemCheck import RUNNING_ON_WINDOWS
 if os.name == "nt":
 	import winreg
 
+	import win32api
 	import win32file
 if TYPE_CHECKING:
 	from opsiclientd.OpsiService import ServiceClient
@@ -266,6 +268,43 @@ def get_registry_value(sub_key: str, value_name: str, root=None, registry_view: 
 
 	with winreg.OpenKeyEx(root, sub_key, 0, flags) as hkey:
 		return winreg.QueryValueEx(hkey, value_name)[0]
+
+
+def get_program_files_dir() -> str:
+	return get_registry_value("Software\\Microsoft\\Windows\\CurrentVersion", "ProgramFilesDir", registry_view=64)
+
+
+def get_user_session_ids(username: str) -> list[int]:
+	"""
+	Get the ids of all display sessions of a user.
+	"""
+	if not username:
+		return []
+
+	# A domain prefix is ignored
+	username = username.split("\\")[-1].lower()
+	return [
+		int(session.id)
+		for session in get_display_sessions(one_session_per_user=False, only_usable=False)
+		if session.user and session.user.lower() == username
+	]
+
+
+def get_available_drive_letter(start: str = "c", end: str = "z") -> str:
+	"""
+	Get the first unused windows drive letter between `start` and `end` (inclusive).
+	"""
+	if not RUNNING_ON_WINDOWS:
+		raise RuntimeError("Drive letters are only available on Windows")
+
+	drive_letters_in_use = {drive[0].lower() for drive in win32api.GetLogicalDriveStrings().split("\0") if drive}
+	for char_code in range(ord(start.lower()), ord(end.lower()) + 1):
+		drive_letter = chr(char_code)
+		if drive_letter not in drive_letters_in_use:
+			logger.info("Available drive letter '%s' found", drive_letter)
+			return drive_letter
+
+	raise RuntimeError(f"No available drive letter between '{start}' and '{end}' found")
 
 
 # TODO: move to opsi or opsi-script

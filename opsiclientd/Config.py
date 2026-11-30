@@ -24,7 +24,6 @@ from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
 from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
 from opsi.system.network import get_fqdn
-from opsi_legacy import System
 
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
 
@@ -359,7 +358,9 @@ class Config:
 				self._config[key].update(defaultToApply[key])
 
 		if sys.platform == "win32":
-			systemDrive = System.getSystemDrive()
+			from opsiclientd.utils import get_program_files_dir
+
+			systemDrive = os.getenv("SystemDrive", "c:")
 			logger.debug("Running on windows: adapting paths to use system drive (%s)", systemDrive)
 			systemDrive += "\\"
 			self._config["cache_service"]["storage_dir"] = os.path.join(systemDrive, "opsi.org", "cache")
@@ -369,7 +370,7 @@ class Config:
 			self._config["global"]["state_file"] = os.path.join(systemDrive, "opsi.org", "opsiclientd", "state.json")
 			self._config["global"]["server_cert_dir"] = os.path.join(systemDrive, "opsi.org", "tls")
 			self._config["global"]["timeline_db"] = os.path.join(systemDrive, "opsi.org", "opsiclientd", "timeline.sqlite")
-			self._config["system"]["program_files_dir"] = System.getProgramFilesDir()
+			self._config["system"]["program_files_dir"] = get_program_files_dir()
 		else:
 			sslCertDir = os.path.join("/etc", "opsi-client-agent")
 

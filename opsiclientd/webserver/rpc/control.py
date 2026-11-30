@@ -52,7 +52,7 @@ from opsiclientd.Events.Utilities.Generators import getEventGenerator, getEventG
 from opsiclientd.Localization import _, get_translation_info
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, download_from_depot
 from opsiclientd.Timeline import Timeline
-from opsiclientd.utils import truncate_log_data
+from opsiclientd.utils import get_available_drive_letter, get_user_session_ids, truncate_log_data
 from opsiclientd.webserver.rpc.interface import Interface
 
 if is_windows():
@@ -594,7 +594,7 @@ class ControlInterface(PipeControlInterface):
 			raise
 
 	def loginOpsiSetupUser(self, admin: bool = True, recreate_user: bool = False) -> None:
-		for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
+		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
 			System.logoffSession(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		self.opsiclientd.loginUser(socket.gethostname().upper(), user_info["name"], user_info["password"])
@@ -659,7 +659,7 @@ class ControlInterface(PipeControlInterface):
 		depot_drive = config.getDepotDrive()
 		if depot_path == depot_drive:
 			# Prefer depot drive if not in use
-			depot_path = depot_drive = System.get_available_drive_letter(start=depot_drive.rstrip(":")).rstrip(":") + ":"
+			depot_path = depot_drive = get_available_drive_letter(start=depot_drive.rstrip(":")) + ":"
 
 		if not os.path.isabs(script):
 			script = os.path.join(depot_path, os.sep, script)
@@ -837,7 +837,7 @@ class ControlInterface(PipeControlInterface):
 		import win32profile
 		import win32security
 
-		for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
+		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
 			System.logoffSession(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		str_sid = win32security.ConvertSidToStringSid(user_info["user_sid"])
@@ -953,7 +953,7 @@ class ControlInterface(PipeControlInterface):
 							logger.warning("Timed out after %r seconds while waiting for process to complete", timeout)
 							break
 				finally:
-					for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
+					for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
 						System.logoffSession(session_id)
 					if script.exists():
 						script.unlink()
