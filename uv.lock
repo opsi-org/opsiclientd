@@ -1,10 +1,10 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'darwin'",
-    "python_full_version < '3.14' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and sys_platform != 'darwin'",
+    "python_full_version < '3.14' and sys_platform == 'darwin'",
     "python_full_version < '3.14' and sys_platform != 'darwin'",
 ]
 
@@ -983,7 +983,7 @@ wheels = [
 
 [[package]]
 name = "opsiclientd"
-version = "4.3.28.4"
+version = "4.3.28.5"
 source = { editable = "." }
 dependencies = [
     { name = "annotated-types" },
@@ -1003,6 +1003,7 @@ dependencies = [
     { name = "python-multipart" },
     { name = "python-opsi" },
     { name = "python-opsi-legacy" },
+    { name = "python-pam", marker = "sys_platform == 'linux'" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pywinpty", marker = "sys_platform == 'win32'" },
     { name = "pyzsync" },
@@ -1059,6 +1060,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0" },
     { name = "python-opsi", specifier = ">=4.3.26.2,<4.4" },
     { name = "python-opsi-legacy", specifier = ">=4.3.9.8,<4.4" },
+    { name = "python-pam", marker = "sys_platform == 'linux'", specifier = ">=2.0" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
     { name = "pywinpty", marker = "sys_platform == 'win32'", specifier = ">=3.0" },
     { name = "pyzsync", specifier = ">=1.2.6" },
