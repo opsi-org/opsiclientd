@@ -12,18 +12,18 @@ from __future__ import annotations
 import json
 import os
 import platform
+import socket
 import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 from urllib.parse import urlparse
 
-import netifaces
 from opsi.file.ini import INIFile
 from opsi.logging import LOG_NOTICE, get_logger, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
 from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
-from opsi.system.network import get_fqdn
+from opsi.system.network import get_fqdn, get_network_info
 
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
 
@@ -70,6 +70,32 @@ kGOsCMSImzajpmtonx3ccPgSOyEWyoEaGij6u80QtFkj9g==
 OPSI_SETUP_USER_NAME = "opsisetupuser"
 
 logger = get_logger()
+
+
+@dataclass
+class DefaultNetworkConfig:
+	interface_name: str
+	ip_address: str
+	netmask: str
+	default_gateway: str
+
+
+def get_default_network_config() -> DefaultNetworkConfig:
+	"""
+	IPv4 configuration of the network interface with the default gateway.
+	"""
+	network_info = get_network_info(include_link_local=False)
+	route = next((route for route in network_info.routes if route.is_default and route.family == socket.AF_INET), None)
+	if not route:
+		raise RuntimeError("No default gateway found")
+	interface = next(
+		(iface for iface in network_info.interfaces if iface.family == socket.AF_INET and iface.name == route.interface_name), None
+	)
+	if not interface or not interface.netmask:
+		raise RuntimeError(f"No IPv4 address found for interface '{route.interface_name}'")
+	return DefaultNetworkConfig(
+		interface_name=interface.name, ip_address=str(interface.address), netmask=str(interface.netmask), default_gateway=str(route.gateway)
+	)
 
 
 @dataclass
@@ -797,19 +823,16 @@ class Config:
 						"defaultGateway": None,
 					}
 					try:
-						gateways = netifaces.gateways()
-						inet_gw = gateways["default"][netifaces.AF_INET]
-						clientConfig["defaultGateway"] = inet_gw[0]
-						iface_name = inet_gw[1]
-						addr = netifaces.ifaddresses(iface_name)[netifaces.AF_INET][0]
-						clientConfig["netmask"] = addr["netmask"]
-						clientConfig["ipAddress"] = addr["addr"]
+						network_config = get_default_network_config()
+						clientConfig["defaultGateway"] = network_config.default_gateway
+						clientConfig["netmask"] = network_config.netmask
+						clientConfig["ipAddress"] = network_config.ip_address
 						logger.info(
 							"Using the following network config for depot selection algorithm: iface=%s addr=%s/%s gw=%s",
-							iface_name,
-							addr["addr"],
-							addr["netmask"],
-							gateways["default"],
+							network_config.interface_name,
+							network_config.ip_address,
+							network_config.netmask,
+							network_config.default_gateway,
 						)
 					except Exception as gwe:
 						raise RuntimeError(f"Failed to get network interface with default gateway: {gwe}") from gwe
