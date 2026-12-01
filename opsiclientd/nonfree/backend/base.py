@@ -195,6 +195,14 @@ class ConfigDataBackend(Backend):
 
 		self._depotId: str | None = to_host_id(depotId or get_fqdn())
 
+	def _getUnstoredAttributes(self, objectClass: type) -> set[str]:
+		"""
+		Attributes of the object class that this backend cannot store.
+
+		Objects read from the backend do not have the original values of these attributes.
+		"""
+		return set()
+
 	def _testFilterAndAttributes(self, Class: type, attributes: list[str] | str | None, **filter: Any) -> None:
 		if not attributes:
 			if not filter:

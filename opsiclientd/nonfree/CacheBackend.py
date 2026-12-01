@@ -241,6 +241,14 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 	def _setMasterBackend(self, masterBackend: ServiceClient) -> None:
 		self._masterBackend = masterBackend
 
+	def _snapshotDiffersFromMaster(
+		self, snapshotObj: BaseObject, masterObj: BaseObject, exclude_attributes: list[str] | None = None
+	) -> bool:
+		assert self._snapshotBackend
+		# The snapshot never has the values of attributes it cannot store, these must not be seen as changed on the server
+		unstored_attributes = self._snapshotBackend._getUnstoredAttributes(type(snapshotObj))
+		return objects_differ(snapshotObj, masterObj, exclude_attributes=[*(exclude_attributes or []), *unstored_attributes])
+
 	def _syncModifiedObjectsWithMaster(
 		self,
 		objectClass: type[BaseObject],
@@ -392,7 +400,7 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		if "ProductOnClient" in modifiedObjects:
 
 			def objectsDifferFunction_poc(snapshotObj: BaseObject, masterObj: BaseObject) -> bool:
-				return objects_differ(
+				return self._snapshotDiffersFromMaster(
 					snapshotObj, masterObj, exclude_attributes=["modificationTime", "actionProgress", "actionResult", "lastAction"]
 				)
 
@@ -451,7 +459,7 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		if "LicenseOnClient" in modifiedObjects:
 
 			def objectsDifferFunction_loc(snapshotObj: BaseObject, masterObj: BaseObject) -> bool:
-				return objects_differ(snapshotObj, masterObj)
+				return self._snapshotDiffersFromMaster(snapshotObj, masterObj)
 
 			def createUpdateObjectFunction_loc(modifiedObj: BaseObject) -> BaseObject:
 				return modifiedObj.clone(identOnly=False)
@@ -478,7 +486,7 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 		for objectClassName in ("ProductPropertyState", "ConfigState"):
 
 			def objectsDifferFunction_pcs(snapshotObj: BaseObject, masterObj: BaseObject) -> bool:
-				return objects_differ(snapshotObj, masterObj)
+				return self._snapshotDiffersFromMaster(snapshotObj, masterObj)
 
 			def createUpdateObjectFunction_pcs(modifiedObj: BaseObject) -> BaseObject:
 				return modifiedObj.clone()

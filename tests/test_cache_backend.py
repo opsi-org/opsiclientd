@@ -15,6 +15,7 @@ import json
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from opsi.opsi.service.model.object import (
@@ -298,6 +299,43 @@ def test_object_lifecycle(tmp_path: Path) -> None:
 		)
 
 
+def test_object_classes_match_schema(tmp_path: Path) -> None:
+	# Attributes without a column are ignored when writing.
+	# If this fails, an object class got a new attribute: add a column for it or remove the attribute before writing.
+	backend = create_backend(tmp_path, "schema")
+	fill_backend(backend)
+	assert backend._sql.ignored_columns == set()
+
+
+def test_attributes_without_column_are_ignored(tmp_path: Path) -> None:
+	backend = create_backend(tmp_path, "resilient")
+	fill_backend(backend)
+
+	# Object class is newer than the database
+	product_on_client = backend.productOnClient_getObjects(productId="my_prod")[0]
+	vars(product_on_client)["newAttribute"] = "value"
+	product_on_client.setActionRequest("setup")
+	backend.productOnClient_insertObject(product_on_client)
+	product_on_client.setActionRequest("update")
+	backend.productOnClient_updateObject(product_on_client)
+	assert backend.productOnClient_getObjects(productId="my_prod")[0].actionRequest == "update"
+	assert backend._sql.ignored_columns == {("PRODUCT_ON_CLIENT", "newAttribute")}
+
+	# Database was created by an older version
+	with backend._sql.session() as session:
+		backend._sql.execute(session, "ALTER TABLE `SOFTWARE` DROP COLUMN `isOperatingSystem`;")
+	backend.auditSoftware_insertObject(
+		AuditSoftware(name="os", version="1", subVersion="", language="", architecture="", isOperatingSystem=True)
+	)
+	assert backend.auditSoftware_getObjects(name="os")[0].isOperatingSystem is False
+
+	# A column added later is used
+	with backend._sql.session() as session:
+		backend._sql.execute(session, "ALTER TABLE `PRODUCT_ON_CLIENT` ADD COLUMN `newAttribute` varchar(16);")
+		backend.productOnClient_updateObject(product_on_client)
+		assert backend._sql.getRow(session, "select `newAttribute` from `PRODUCT_ON_CLIENT` where `productId` = 'my_prod'") == ["value"]
+
+
 def test_credentials(tmp_path: Path) -> None:
 	backend = create_backend(tmp_path, "credentials")
 	backend.host_insertObject(OpsiDepotserver(id=DEPOT_ID, opsiHostKey="b" * 32))
@@ -469,3 +507,33 @@ def test_client_cache_backend_tracks_modifications(tmp_path: Path) -> None:
 	cache_backend.removeBackendChangeListener(tracker)
 	cache_backend.backend_setOptions({"additionalReferentialIntegrityChecks": False})
 	assert work_backend.backend_getOptions()["additionalReferentialIntegrityChecks"] is False
+
+
+def test_sync_to_master_ignores_attributes_missing_in_snapshot(tmp_path: Path) -> None:
+	work_backend = create_backend(tmp_path, "work")
+	snapshot_backend = create_backend(tmp_path, "snapshot")
+	fill_backend(snapshot_backend)
+	# Snapshot database was created by an older version
+	with snapshot_backend._sql.session() as session:
+		snapshot_backend._sql.execute(session, "ALTER TABLE `LICENSE_ON_CLIENT` DROP COLUMN `notes`;")
+
+	license_on_client = snapshot_backend.licenseOnClient_getObjects()[0]
+	master_license_on_client = license_on_client.clone()
+	master_license_on_client.setNotes("not available in snapshot")
+	master_backend = MagicMock()
+	master_backend.licenseOnClient_getObjects.return_value = [master_license_on_client]
+
+	cache_backend = ClientCacheBackend(
+		workBackend=work_backend,
+		snapshotBackend=snapshot_backend,
+		masterBackend=master_backend,
+		clientId=CLIENT1_ID,
+		depotId=DEPOT_ID,
+		backendInfo={},
+		auditHardwareConfigFile=str(tmp_path / "hwaudit.json"),
+	)
+	cache_backend._updateMasterFromWorkBackend(
+		[{"command": "delete", "objectClass": "LicenseOnClient", "ident": license_on_client.getIdent()}]
+	)
+	# The object is unchanged on the server as far as the snapshot can tell, deletion must not be prevented
+	master_backend.licenseOnClient_deleteObjects.assert_called_once_with([license_on_client])

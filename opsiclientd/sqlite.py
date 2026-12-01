@@ -40,14 +40,23 @@ class SQLite:
 	Queries are passed as strings, values are escaped with the escape* methods.
 	Sessions are re-entrant per thread: a nested session shares the connection
 	of the outermost one, which commits or rolls back.
+
+	With ignore_unknown_columns, insert and update skip values for which the table has no column.
+	The skipped columns are collected in ignored_columns as (table, column).
 	"""
 
 	AUTOINCREMENT = ""
 
-	def __init__(self, database: str = MEMORY_DATABASE, log_queries: bool = False, **_kwargs: Any) -> None:
+	def __init__(
+		self, database: str = MEMORY_DATABASE, log_queries: bool = False, ignore_unknown_columns: bool = False, **_kwargs: Any
+	) -> None:
 		self._database = str(database)
 		self.log_queries = log_queries
+		self.ignore_unknown_columns = ignore_unknown_columns
+		self.ignored_columns: set[tuple[str, str]] = set()
 		self._tables: dict[str, list[str]] = {}
+		# Schema version and the columns of all tables at this version
+		self._columns: tuple[int, dict[str, set[str]]] = (-1, {})
 		self._local = threading.local()
 		self._memory_connection: sqlite3.Connection | None = None
 		self._memory_lock = threading.RLock()
@@ -71,10 +80,13 @@ class SQLite:
 		if self._memory_connection:
 			self._memory_connection.close()
 			self._memory_connection = None
+			self._columns = (-1, {})
 
 	def delete_db(self) -> None:
 		self.disconnect()
 		self._tables = {}
+		# The schema version of a new database starts from the beginning
+		self._columns = (-1, {})
 		if self._database != MEMORY_DATABASE and os.path.exists(self._database):
 			os.remove(self._database)
 
@@ -143,7 +155,37 @@ class SQLite:
 		row = session.execute(query).fetchone()
 		return list(row) if row else []
 
+	def getColumns(self, session: sqlite3.Connection, table: str) -> set[str] | None:
+		"""
+		Get the lowercased column names of a table, None if the table does not exist.
+
+		The result is cached until the schema of the database changes.
+		"""
+		# Read the version first: if the schema changes in between, the next call reloads
+		schema_version = session.execute("PRAGMA schema_version;").fetchone()[0]
+		cached_version, columns = self._columns
+		if cached_version != schema_version:
+			columns = {name: {column.lower() for column in table_columns} for name, table_columns in self.getTables(session).items()}
+			self._columns = (schema_version, columns)
+		return columns.get(table.upper())
+
+	def _known_columns_only(self, session: sqlite3.Connection, table: str, valueHash: dict[str, Any]) -> dict[str, Any]:
+		if not self.ignore_unknown_columns:
+			return valueHash
+		columns = self.getColumns(session, table)
+		if columns is None:
+			return valueHash
+
+		# Column names are case-insensitive in SQLite
+		known_values = {key: value for key, value in valueHash.items() if key.lower() in columns}
+		for column in valueHash.keys() - known_values.keys():
+			if (table, column) not in self.ignored_columns:
+				self.ignored_columns.add((table, column))
+				logger.warning("Table '%s' of %s has no column '%s', value will not be stored", table, self, column)
+		return known_values
+
 	def insert(self, session: sqlite3.Connection, table: str, valueHash: dict[str, Any]) -> int:
+		valueHash = self._known_columns_only(session, table, valueHash)
 		if not valueHash:
 			raise BackendBadValueError("No values given")
 
@@ -161,6 +203,7 @@ class SQLite:
 		valueHash: dict[str, Any],
 		updateWhereNone: bool = False,
 	) -> int:
+		valueHash = self._known_columns_only(session, table, valueHash)
 		if not valueHash:
 			raise BackendBadValueError("No values given")
 

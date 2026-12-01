@@ -60,6 +60,14 @@ __all__ = ("SQLiteBackend", "SQLiteObjectBackendModificationTracker")
 
 logger = get_logger()
 
+# Tables of the object classes for which _getUnstoredAttributes is supported, these classes are stored in a single table
+_OBJECT_CLASS_TABLES: dict[type, str] = {
+	ConfigState: "CONFIG_STATE",
+	LicenseOnClient: "LICENSE_ON_CLIENT",
+	ProductOnClient: "PRODUCT_ON_CLIENT",
+	ProductPropertyState: "PRODUCT_PROPERTY_STATE",
+}
+
 
 class SQLiteObjectBackendModificationTracker(BackendModificationListener):
 	"""
@@ -161,7 +169,8 @@ class SQLiteBackend(ConfigDataBackend):
 		self._auditHardwareConfig: dict[str, dict[str, dict[str, str]]] = {}
 		self.unique_hardware_addresses = to_bool(kwargs.get("unique_hardware_addresses", True))
 		self._setAuditHardwareConfig(self.auditHardware_getConfig())
-		self._sql = SQLite(**kwargs)
+		# The database can be older than the object classes, attributes without a column must not break writing
+		self._sql = SQLite(ignore_unknown_columns=True, **kwargs)
 		logger.debug("SQLiteBackend created: %s", self)
 
 	def __repr__(self) -> str:
@@ -311,10 +320,6 @@ class SQLiteBackend(ConfigDataBackend):
 				del _hash["actionSequence"]
 			except KeyError:
 				pass  # not there - can be
-		elif object.getType() == "AuditSoftware":
-			fields = self._sql.getTables(allow_cached=True).get("SOFTWARE", [])
-			if fields and "isOperatingSystem" not in fields and "isOperatingSystem" in _hash:
-				del _hash["isOperatingSystem"]
 
 		if issubclass(object.__class__, Relationship):
 			try:
@@ -329,6 +334,18 @@ class SQLiteBackend(ConfigDataBackend):
 				del _hash[objectAttribute]
 
 		return _hash
+
+	def _getUnstoredAttributes(self, objectClass: type) -> set[str]:
+		table = _OBJECT_CLASS_TABLES.get(objectClass)
+		if not table:
+			return set()
+		with self._sql.session() as session:
+			columns = self._sql.getColumns(session, table)
+		if columns is None:
+			return set()
+		# Relationships are stored without type
+		stored = {"type", *columns}
+		return {attribute for attribute in get_possible_class_attributes(objectClass) if attribute.lower() not in stored}
 
 	def _objectAttributeToDatabaseAttribute(self, objectClass: type, attribute: str) -> str:
 		if attribute == "id":
