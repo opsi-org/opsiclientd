@@ -31,6 +31,7 @@ INDEX_PAGE = """<?xml version="1.0" encoding="UTF-8"?>
 			<li><a target="_blank" href="/interface/opsiclientd">control interface</a></li>
 			<li><a target="_blank" href="/interface/kiosk">kiosk interface</a></li>
 			<li><a target="_blank" href="/interface/rpc">cache service interface</a></li>
+			%(kiosk_link)s
 		</ul>
 	</div>
 </body>
@@ -44,7 +45,17 @@ router = APIRouter()
 
 @router.get("/")
 def index_page() -> HTMLResponse:
-	return HTMLResponse(INDEX_PAGE % {"hostname": config.get("global", "host_id"), "version": __version__})
+	kiosk_link = ""
+	if config.get("control_server", "kiosk_api_active"):
+		kiosk_link = '<li><a target="_blank" href="/webkiosk/launch">OPSI-Web-Kiosk</a></li>'
+	return HTMLResponse(
+		INDEX_PAGE
+		% {
+			"hostname": config.get("global", "host_id"),
+			"version": __version__,
+			"kiosk_link": kiosk_link,
+		}
+	)
 
 
 @router.get("/favicon.ico")
