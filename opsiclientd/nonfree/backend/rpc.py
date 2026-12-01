@@ -272,6 +272,16 @@ class CacheServiceRPC(RPCProductDependencyMixin, Interface):
 			licenses=licenses, legacy_modules=legacy_modules, dates=dates, allow_cache=allow_cache
 		)
 
+	def backend_getSystemConfiguration(self) -> dict[str, Any]:
+		# Logs are not stored while offline, the values mirror the opsiconfd defaults and are used by clients to limit log size
+		return {
+			"log": {
+				"size_limit": 5_000_000,
+				"keep_rotated": 0,
+				"types": ["bootimage", "clientconnect", "instlog", "opsiconfd", "userlogin", "winpe"],
+			}
+		}
+
 	def backend_getInterface(self) -> list[dict[str, Any]]:
 		return self._interface_list
 

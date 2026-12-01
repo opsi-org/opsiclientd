@@ -87,6 +87,8 @@ def test_interface(env: RPCEnvironment) -> None:
 	for object_type in OBJECT_TYPES:
 		for suffix in ("insertObject", "updateObject", "createObjects", "updateObjects", "getObjects", "getIdents", "deleteObjects"):
 			assert f"{object_type.prefix}_{suffix}" in interface
+	assert interface["backend_getSystemConfiguration"].params == []
+	assert env.rpc.backend_getSystemConfiguration()["log"]["size_limit"] > 0
 	assert env.rpc.backend_getInterface() == [interface[name].as_dict() for name in sorted(interface)]
 
 
