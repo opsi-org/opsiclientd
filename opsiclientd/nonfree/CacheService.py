@@ -11,6 +11,7 @@ opsiclientd.nonfree.CacheService
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -1309,7 +1310,15 @@ class ProductCacheService(threading.Thread):
 
 		url = urlparse(depot_url)
 		if url.scheme == "file":
-			return LocalDepotSource(url2pathname(unquote(url.path)))
+			path = url.path
+			if RUNNING_ON_WINDOWS and url.netloc and url.netloc.lower() != "localhost":
+				if re.match(r"^[a-zA-Z]:", url.netloc):
+					# Non-standard url like file://C:\path, urlparse puts the path into netloc
+					path = f"{url.netloc}{url.path}"
+				else:
+					# UNC path: file://server/share/dir
+					path = f"//{url.netloc}{url.path}"
+			return LocalDepotSource(url2pathname(unquote(path)))
 		if str(url.scheme).startswith("webdav"):
 			scheme = "https" if url.scheme.endswith("s") else "http"
 			hostname = f"[{url.hostname}]" if ":" in (url.hostname or "") else url.hostname
