@@ -28,15 +28,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-import opsi_legacy
-from opsi.process import Process, run_command, run_script
-
-sys.modules["OPSI"] = opsi_legacy
 import psutil
 from opsi import __version__ as python_opsi_version
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import OpsiPackage
 from opsi.opsi.service.model.type import to_bool, to_string, to_string_lower
+from opsi.process import Process, run_command, run_script
 from opsi.system import power
 from opsi.system.file.operation import get_link_target, link
 from opsi.system.session import LinuxDisplaySessionClass, WindowsDisplaySessionState, get_display_sessions
