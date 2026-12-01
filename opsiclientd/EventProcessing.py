@@ -344,16 +344,6 @@ class EventProcessingThread(threading.Thread):
 			logger.error("Failed to start notifier application '%s': %s", command, err)
 		return None
 
-	def closeProcessWindows(self, processId: int) -> None:
-		try:
-			opsiclientd_rpc = config.get("opsiclientd_rpc", "command")
-			command = f'{opsiclientd_rpc} "exit(); System.close_process_windows(process_id={processId})"'
-		except Exception as err:
-			raise RuntimeError(f"opsiclientd_rpc command not defined: {err}") from err
-
-		# TODO: collect exit codes to avoid Zombie Process
-		self.opsiclientd.runCommandInSession(command=command, session_id=self.getSessionId(), wait=False, hide_window=True)
-
 	def setActionProcessorInfo(self) -> None:
 		action_processor_filename = config.get("action_processor", "filename")
 		action_processor_local_dir = config.get("action_processor", "local_dir")

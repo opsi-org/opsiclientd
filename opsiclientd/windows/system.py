@@ -6,18 +6,13 @@
 """
 opsiclientd.windows.system
 
-Windows desktop and window handling.
+Windows desktop handling.
 
-This module is available as `System` for the rpc expressions executed by opsiclientd_rpc.
+The functions are used by the rpc expressions executed by opsiclientd_rpc (see opsiclientdrpc.py).
 """
 
 import win32con
-import win32gui
-import win32process
 import win32service
-from opsi.logging import get_logger
-
-logger = get_logger()
 
 
 def get_active_desktop_name() -> str:
@@ -28,25 +23,3 @@ def get_active_desktop_name() -> str:
 def switch_desktop(name: str) -> None:
 	desktop = win32service.OpenDesktop(str(name), 0, 0, win32con.MAXIMUM_ALLOWED)
 	desktop.SwitchDesktop()
-
-
-def get_process_window_handles(process_id: int) -> list[int]:
-	process_id = int(process_id)
-	logger.info("Getting window handles of process with id %s", process_id)
-	window_handles: list[int] = []
-
-	def callback(window_handle: int, handles: list[int]) -> bool:
-		if win32process.GetWindowThreadProcessId(window_handle)[1] == process_id:
-			logger.debug("Found window %s of process with id %s", window_handle, process_id)
-			handles.append(window_handle)
-		return True
-
-	win32gui.EnumWindows(callback, window_handles)
-	return window_handles
-
-
-def close_process_windows(process_id: int) -> None:
-	logger.info("Closing windows of process with id %s", process_id)
-	for window_handle in get_process_window_handles(process_id):
-		logger.debug("Sending WM_CLOSE message to window %s", window_handle)
-		win32gui.SendMessage(window_handle, win32con.WM_CLOSE, 0, 0)

@@ -20,9 +20,9 @@ from opsi.opsi.service.client import ServiceClient, set_rpc_timeout
 from opsiclientd import DEFAULT_FILE_LOG_FORMAT, __version__
 
 if sys.platform == "win32":
-	# Do not remove this import, it's needed by using this module from CLI
-	# The rpc expressions executed by opsiclientd use it (see Opsiclientd.py and EventProcessing.py)
-	from opsiclientd.windows import system as System  # noqa: F401
+	# Do not remove these imports, they are needed by using this module from CLI
+	# The rpc expressions executed by opsiclientd use them (see Opsiclientd.py)
+	from opsiclientd.windows.system import get_active_desktop_name, switch_desktop  # noqa: F401
 
 logger = get_logger()
 

@@ -967,7 +967,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			if sessionId is None:
 				raise RuntimeError("No active session found to get current active desktop name")
 
-		rpc = f'setCurrentActiveDesktopName("{sessionId}", System.get_active_desktop_name())'
+		rpc = f'setCurrentActiveDesktopName("{sessionId}", get_active_desktop_name())'
 		cmd = opsiclientd_rpc + ' "' + rpc.replace('"', '\\"') + '"'
 		try:
 			self.runCommandInSession(command=cmd, session_id=sessionId, session_desktop="winlogon", wait=True, timeout=60, hide_window=True)
@@ -996,7 +996,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			if sessionId is None:
 				raise RuntimeError("No active session found to switch desktop")
 
-		rpc = f"noop(System.switch_desktop('{desktop}'))"
+		rpc = f"noop(switch_desktop('{desktop}'))"
 		cmd = f'{opsiclientd_rpc} "{rpc}"'
 
 		try:
