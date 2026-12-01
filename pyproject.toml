@@ -14,6 +14,7 @@ dependencies = [
 	"macholib>=1.14",
 	"pydantic>=2.13",
 	"pydantic-core>=2.46",
+	"python-multipart>=0.0.9",
 	"pyelftools>=0.31",
 	"python-opsi>=4.3.36.2,<4.4",
 	"starlette>=0.39",
