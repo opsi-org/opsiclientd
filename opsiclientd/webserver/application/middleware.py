@@ -43,6 +43,7 @@ REDIRECTS = {
 	"/rpcinterface": "/interface/rpc/",
 	"/files/logs": "/download/logs",
 }
+LOCAL_KIOSK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 logger = get_logger()
 config = Config()
@@ -51,9 +52,13 @@ BasicAuth = namedtuple("BasicAuth", ["username", "password"])
 default_server_header = f"opsiclientd {__version__}"
 
 
+def is_local_kiosk_path(path: str) -> bool:
+	return path == "/webkiosk" or path.startswith("/webkiosk/")
+
+
 def unauthenticated_access_allowed(scope: Scope) -> bool:
 	return scope["client"][0] in ("127.0.0.1", "::1") and (
-		scope["path"].startswith(("/kiosk", "/static")) or scope["path"] in ("/", "/favicon.ico")
+		scope["path"].startswith(("/kiosk", "/static")) or is_local_kiosk_path(scope["path"]) or scope["path"] in ("/", "/favicon.ico")
 	)
 
 
@@ -210,6 +215,15 @@ class BaseMiddleware:
 	async def handle_request(self, scope: Scope, receive: Receive, send: Send) -> None:
 		scope["request_headers"] = request_headers = Headers(scope=scope)
 		scope["client"] = self.get_client_address(scope)
+		path = scope["path"]
+		if scope["client"][0] in ("127.0.0.1", "::1") and is_local_kiosk_path(path):
+			host = request_headers.get("host", "")
+			try:
+				host_name = urlparse(f"//{host}").hostname
+			except ValueError:
+				host_name = None
+			if host_name not in LOCAL_KIOSK_HOSTS:
+				raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Kiosk requests must use a loopback host")
 		if redir_path := REDIRECTS.get(scope["path"].rstrip("/")):
 			logger.debug("Redirecting %r to %r", scope["path"], redir_path)
 			return await RedirectResponse(url=redir_path, status_code=status.HTTP_301_MOVED_PERMANENTLY)(scope, receive, send)
