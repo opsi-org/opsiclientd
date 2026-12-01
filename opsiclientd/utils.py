@@ -115,7 +115,7 @@ def get_version_from_elf_binary(filename: str | Path) -> str:
 
 
 def get_version_from_dos_binary(filename: str | Path) -> str:
-	import pefile
+	import pefile  # ty: ignore[import-not-found]
 
 	try:
 		pef = pefile.PE(str(filename))

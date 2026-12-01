@@ -85,7 +85,7 @@ class OpsiclientdNT(Opsiclientd):
 
 	def sendSAS(self) -> None:
 		logger.info("Sending SAS")
-		from ctypes import windll  # ty: ignore[import-not-found]
+		from ctypes import windll  # ty: ignore[missing-module-member]
 
 		windll.sas.SendSAS(0)
 
