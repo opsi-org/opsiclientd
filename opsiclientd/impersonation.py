@@ -56,7 +56,7 @@ class NetworkImpersonation:
 			win32con.LOGON32_PROVIDER_DEFAULT,
 		)
 		try:
-			win32security.ImpersonateLoggedOnUser(self._token)
+			win32security.ImpersonateLoggedOnUser(self._token)  # ty: ignore[invalid-argument-type]
 		except Exception:
 			self.end()
 			raise
@@ -94,7 +94,7 @@ class NetworkImpersonation:
 		)
 		creation_flags = win32process.CREATE_NEW_CONSOLE
 		# The stubs do not allow None for the optional arguments
-		process, thread, process_id, _ = win32process.CreateProcessAsUser(  # ty: ignore[invalid-argument-type]
+		process, thread, process_id, _ = win32process.CreateProcessAsUser(
 			self._token,
 			None,  # ty: ignore[invalid-argument-type]
 			command,

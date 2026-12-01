@@ -18,15 +18,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from opsi.crypt.secret import SecretAlphabet, generate_secret
+from opsi.exception import OpsiServiceError
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import PackageContentFileEntryType, parse_package_content_file
 from opsi.opsi.service.model.object import ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
-from opsi_legacy.Util.Repository import Repository, RepositoryError, getRepository
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
@@ -37,8 +38,9 @@ from opsiclientd.Message import ProgressSubjectProxy
 from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
 from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsiclientd.nonfree.CacheBackend import ClientCacheBackend, add_products_from_setup_after_install
+from opsiclientd.nonfree.depot_source import DepotSource, LocalDepotSource, WebDAVDepotSource, open_cifs_depot_source
 from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
-from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient
+from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, get_service_client
 from opsiclientd.State import State
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_WINDOWS
 from opsiclientd.Timeline import Timeline
@@ -784,7 +786,7 @@ class ProductCacheService(threading.Thread):
 		self._product_progress_observer: ProgressSubjectProxy | None = None
 		self._overall_progress_observer: ProgressSubjectProxy | None = None
 
-		self._repository: Repository | None = None
+		self._depot_source: DepotSource | None = None
 
 		self._continue_event = threading.Event()
 		self._continue_event.set()
@@ -1206,7 +1208,7 @@ class ProductCacheService(threading.Thread):
 
 					self.last_errors = []
 					retry_config = RetryConfig(
-						on=(RepositoryError, ConnectionError, IOError, FileNotFoundError),
+						on=(OpsiServiceError, OSError),
 						attempts=3,
 						timeout=36000,
 						wait_initial=10,
@@ -1260,9 +1262,9 @@ class ProductCacheService(threading.Thread):
 			timeline.setEventEnd(eventId)
 
 		self._working = False
-		if self._repository:
-			self._repository.disconnect()
-			self._repository = None
+		if self._depot_source:
+			self._depot_source.close()
+			self._depot_source = None
 
 	def _setProductCacheState(self, productId: str, key: str, value: Any, updateProductOnClient: bool = True) -> None:
 		if "products" not in self._state:
@@ -1299,26 +1301,20 @@ class ProductCacheService(threading.Thread):
 				]
 			)
 
-	def _getRepository(self, productId: str) -> Repository:
+	def _get_depot_source(self, productId: str) -> DepotSource:
 		config.selectDepotserver(configService=self.service_client, mode="sync", event=None, productIds=[productId])
-		if not config.get("depot_server", "url"):
+		depot_url = config.get("depot_server", "url")
+		if not depot_url:
 			raise RuntimeError("Cannot cache product files: depot_server.url undefined")
 
-		url = urlparse(config.get("depot_server", "url"))
+		url = urlparse(depot_url)
+		if url.scheme == "file":
+			return LocalDepotSource(url2pathname(unquote(url.path)))
 		if str(url.scheme).startswith("webdav"):
-			depotServerUsername = config.get("global", "host_id")
-			depotServerPassword = config.get("global", "opsi_host_key")
-
-			kwargs: dict[str, Any] = {"username": depotServerUsername, "password": depotServerPassword}
-			if str(url.scheme).startswith("webdavs"):
-				kwargs["verify_server_cert"] = (
-					config.get("global", "verify_server_cert") or config.get("global", "verify_server_cert_by_ca")
-				) and os.path.exists(config.ca_cert_file)
-				kwargs["ca_cert_file"] = config.ca_cert_file if kwargs["verify_server_cert"] else None
-				kwargs["proxy_url"] = config.get("global", "proxy_url")
-				kwargs["ip_version"] = config.get("global", "ip_version")
-
-			return getRepository(config.get("depot_server", "url"), **kwargs)
+			scheme = "https" if url.scheme.endswith("s") else "http"
+			hostname = f"[{url.hostname}]" if ":" in (url.hostname or "") else url.hostname
+			port = url.port or (443 if scheme == "https" else 80)
+			return WebDAVDepotSource(get_service_client(f"{scheme}://{hostname}:{port}"), url.path)
 
 		if self._impersonation:
 			try:
@@ -1334,18 +1330,14 @@ class ProductCacheService(threading.Thread):
 			mount = False
 		mount_point = None
 		if RUNNING_ON_DARWIN:
-			mount_point = str(
+			mount_point = (
 				Path(config.get("depot_server", "drive")).parent
 				/ f".cifs-mount.{generate_secret(5, alphabet=SecretAlphabet.ASCII_LETTERS)}"
 			)
-		self._repository = getRepository(
-			config.get("depot_server", "url"),
-			username=depotServerUsername,
-			password=depotServerPassword,
-			mount=mount,
-			mountPoint=mount_point,
+		self._depot_source = open_cifs_depot_source(
+			depot_url, username=depotServerUsername, password=depotServerPassword, mount=mount, mount_point=mount_point
 		)
-		return self._repository
+		return self._depot_source
 
 	def _rename_product_cache_dir(self, product_id: str, new_product_id: str) -> None:
 		if product_id == new_product_id:
@@ -1374,10 +1366,10 @@ class ProductCacheService(threading.Thread):
 		self._setProductCacheState(productId, "failure", None, updateProductOnClient=False)
 
 		event_id = None
-		repository = None
+		depot_source = None
 		exception = None
 		try:
-			repository = self._getRepository(productId)
+			depot_source = self._get_depot_source(productId)
 			masterDepotId = config.get("depot_server", "master_depot_id")
 			if not masterDepotId:
 				raise ValueError("Cannot cache product files: depot_server.master_depot_id undefined")
@@ -1427,7 +1419,7 @@ class ProductCacheService(threading.Thread):
 
 			package_content_file = f"{productId}/{productId}.files"
 			local_package_content_file = os.path.join(self._product_cache_dir, productId, f"{productId}.files")
-			repository.download(source=package_content_file, destination=local_package_content_file)
+			depot_source.download(package_content_file, local_package_content_file)
 			product_size = 0
 			file_count = 0
 			for entry in parse_package_content_file(Path(local_package_content_file)):
@@ -1501,7 +1493,7 @@ class ProductCacheService(threading.Thread):
 			)
 
 			productSynchronizer = DepotToLocalDirectorySynchronizer(
-				sourceDepot=repository,
+				sourceDepot=depot_source,
 				destinationDirectory=str(self._product_cache_dir),
 				productIds=[productId],
 				maxBandwidth=self._max_bandwidth,
@@ -1527,12 +1519,12 @@ class ProductCacheService(threading.Thread):
 		if event_id:
 			timeline.setEventEnd(event_id)
 
-		if repository:
+		if depot_source:
 			try:
-				repository.disconnect()
-				logger.info("Disconnected from repository")
+				depot_source.close()
+				logger.info("Closed depot source")
 			except Exception as err:
-				logger.warning("Failed to disconnect from repository: %s", err)
+				logger.warning("Failed to close depot source: %s", err)
 
 		if self._impersonation:
 			try:
