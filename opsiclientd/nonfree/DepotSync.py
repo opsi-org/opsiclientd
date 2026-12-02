@@ -11,7 +11,7 @@ opsiclientd.nonfree.DepotSync
 import os
 import shutil
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,11 @@ class DepotToLocalDirectorySynchronizer:
 		maxBandwidth: int = 0,
 		dynamicBandwidth: bool = False,
 		continue_event: threading.Event | None = None,
+		download_started: Callable[[], None] | None = None,
 	) -> None:
+		"""
+		download_started is called once, before the first file is downloaded. It is not called if all files are up to date.
+		"""
 		productIds = productIds or []
 		self._sourceDepot: DepotSource = sourceDepot
 		self._destinationDirectory: str = to_string(destinationDirectory)
@@ -47,6 +51,7 @@ class DepotToLocalDirectorySynchronizer:
 		os.makedirs(self._destinationDirectory, exist_ok=True)
 		self._sourceDepot.set_bandwidth(max_bandwidth=maxBandwidth, dynamic=dynamicBandwidth)
 		self._continue_event = continue_event
+		self._download_started = download_started
 
 	def _synchronizeDirectories(self, source: str, destination: str, progressSubject: ProgressSubject | None = None) -> None:
 		source = to_string(source)
@@ -116,6 +121,10 @@ class DepotToLocalDirectorySynchronizer:
 						localSize = os.path.getsize(destinationPath)
 						if localSize == size and md5s == self._fileInfo[relSource].md5sum:
 							continue
+
+				if self._download_started:
+					download_started, self._download_started = self._download_started, None
+					download_started()
 
 				if progressSubject:
 					progressSubject.setMessage(f"Downloading file '{item.name}'")

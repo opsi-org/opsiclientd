@@ -13,6 +13,7 @@ import os
 import threading
 from collections.abc import Iterator
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -39,6 +40,7 @@ from opsiclientd.nonfree.CacheService import (
 	ProductCacheInsufficientCacheSpaceException,
 	ProductCacheService,
 )
+from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
 from opsiclientd.State import State
 from opsiclientd.utils import DiskSpaceUsage, get_directory_size
 
@@ -423,6 +425,8 @@ def test_cache_product(tmp_path: Path) -> None:
 
 	class MockService:
 		updated_pocs: ClassVar[list[ProductOnClient]] = []
+		# The caching state is reported in actionProgress
+		cache_attributes_available = False
 
 		# Mock the ServiceClient class
 		def productOnClient_updateObjects(self, productOnClients: list[ProductOnClient]) -> None:
@@ -775,6 +779,7 @@ def test_cache_products_skips_products_missing_on_depot(tmp_path: Path) -> None:
 		self._min_free_disk_space = 0
 
 	service_client = MagicMock()
+	service_client.cache_attributes_available = False
 	service_client.productOnClient_getObjects.return_value = [
 		ProductOnClient(clientId=client_id, productType="LocalbootProduct", productId=product_id, actionRequest="setup")
 		for product_id in [*missing_product_ids, "prod1"]
@@ -802,3 +807,245 @@ def test_cache_products_skips_products_missing_on_depot(tmp_path: Path) -> None:
 		if poc.actionResult == "failed"
 	]
 	assert failed_product_ids == missing_product_ids
+
+
+CLIENT_ID = "client1.opsi.test"
+DEPOT_ID = "depot1.opsi.test"
+
+
+class FakeConfigService:
+	"""Config server that supports the cache attributes and keeps them like opsiconfd. Attributes that are None stay unchanged."""
+
+	cache_attributes_available = True
+
+	def __init__(self, depot_path: Path, action_product_ids: set[str]) -> None:
+		self.depot_path = depot_path
+		self.action_product_ids = action_product_ids
+		self.cache_attributes: dict[str, dict[str, Any]] = {}
+		self.updates: list[ProductOnClient] = []
+
+	def productOnClient_updateObjects(self, productOnClients: list[ProductOnClient]) -> None:
+		for product_on_client in productOnClients:
+			self.updates.append(product_on_client)
+			values = {
+				attribute: getattr(product_on_client, attribute)
+				for attribute in ("cacheStatus", "cacheVersion", "cacheInfo")
+				if getattr(product_on_client, attribute) is not None
+			}
+			if values:
+				self.cache_attributes.setdefault(product_on_client.productId, {}).update(values)
+
+	def productOnClient_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[ProductOnClient]:
+		if "cacheStatus" in filter:
+			return [
+				ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=CLIENT_ID, **values)
+				for product_id, values in self.cache_attributes.items()
+				if values.get("cacheStatus") in filter["cacheStatus"]
+			]
+		return [
+			ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=CLIENT_ID, actionRequest="setup")
+			for product_id in sorted(self.action_product_ids)
+		]
+
+	def productOnDepot_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[ProductOnDepot]:
+		return [
+			ProductOnDepot(depotId=DEPOT_ID, productType="LocalbootProduct", productId=path.name, productVersion="1.0", packageVersion="1")
+			for path in sorted(self.depot_path.iterdir())
+			if "productId" not in filter or path.name == filter["productId"]
+		]
+
+	def product_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Product]:
+		return [LocalbootProduct(id=filter["id"], productVersion="1.0", packageVersion="1", name=filter["id"])]
+
+	def host_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Host]:
+		return [OpsiDepotserver(id=DEPOT_ID, depotRemoteUrl=f"file://{self.depot_path}")]
+
+	def config_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Config]:
+		return []
+
+	def configState_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[ConfigState]:
+		return []
+
+	def configState_getClientToDepotserver(self, **filter: Any) -> list[dict[str, str]]:
+		return [{"clientId": CLIENT_ID, "depotId": DEPOT_ID}]
+
+	def user_getCredentials(self, username: str | None = None, hostId: str | None = None) -> dict[str, str]:
+		return {"password": "secret", "rsaPrivateKey": ""}
+
+	def connected(self) -> bool:
+		return True
+
+	def status(self, product_id: str) -> tuple[str | None, str | None, str | None]:
+		"""Status, version and info of a product as they are stored on the server."""
+		values = self.cache_attributes.get(product_id, {})
+		return (values.get("cacheStatus"), values.get("cacheVersion"), values.get("cacheInfo"))
+
+	def reported(self, product_id: str) -> list[tuple[str | None, str | None]]:
+		"""Status and version of the updates for a product, in the order they were sent."""
+		return [(poc.cacheStatus, poc.cacheVersion) for poc in self.updates if poc.productId == product_id]
+
+
+@dataclass
+class CacheStatusEnvironment:
+	service: ProductCacheService
+	config_service: FakeConfigService
+	depot_path: Path
+
+	def write_depot_product(self, product_id: str, content: bytes) -> None:
+		"""Create or change a product on the depot, the version stays the same."""
+		product_path = self.depot_path / product_id
+		product_path.mkdir(exist_ok=True)
+		(product_path / "data.bin").write_bytes(content)
+		create_package_content_file(product_path)
+
+	def cache_products(self, *action_product_ids: str) -> None:
+		self.config_service.action_product_ids = set(action_product_ids)
+		self.config_service.updates.clear()
+		self.service._cacheProducts()
+
+
+@pytest.fixture
+def cache_status_environment(tmp_path: Path) -> Iterator[CacheStatusEnvironment]:
+	opsiclientd_config = OpsiclientdConfig()
+	opsiclientd_config.set("global", "host_id", CLIENT_ID)
+	opsiclientd_config.set("depot_server", "master_depot_id", DEPOT_ID)
+	opsiclientd_config.set("global", "state_file", str(tmp_path / "state.json"))
+	State().start()
+	State().set("product_cache_service", {})
+
+	storage_dir = tmp_path / "storage"
+	depot_path = tmp_path / "server" / "depot"
+	depot_path.mkdir(parents=True)
+
+	def update_config(self: ProductCacheService) -> None:
+		self._storage_dir = storage_dir
+		self._temp_dir = storage_dir / "tmp"
+		self._product_cache_dir = storage_dir / "depot"
+		self._product_cache_target_size = 1_000_000_000
+		self._product_cache_max_size = 1_000_000_000
+		self._min_free_disk_space = 0
+
+	def disk_space_usage(path: Path | str) -> DiskSpaceUsage:
+		return DiskSpaceUsage(capacity=100_000_000_000, available=50_000_000_000, used=50_000_000_000, usage=0.5)
+
+	config_service = FakeConfigService(depot_path, set())
+	with (
+		patch("opsiclientd.nonfree.CacheService.get_disk_space_usage", disk_space_usage),
+		patch("opsiclientd.nonfree.CacheService.ProductCacheService._updateConfig", update_config),
+		patch("opsiclientd.nonfree.CacheService.ProductCacheService.service_client", config_service),
+	):
+		environment = CacheStatusEnvironment(ProductCacheService(opsiclientd=None), config_service, depot_path)  # ty: ignore[invalid-argument-type]
+		for product_id in ("opsi-script", "prod1", "prod2"):
+			environment.write_depot_product(product_id, product_id.encode("ascii"))
+		yield environment
+
+
+def test_cache_status_is_reported_when_products_are_cached(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+
+	environment.cache_products("prod1")
+
+	assert environment.config_service.reported("prod1") == [("caching", "1.0-1"), ("cached", "1.0-1")]
+	assert environment.config_service.status("prod1") == ("cached", "1.0-1", "")
+	# Products that are cached without an action request are reported as well
+	assert environment.config_service.status("opsi-script") == ("cached", "1.0-1", "")
+	assert environment.config_service.status("prod2") == (None, None, None)
+	# The caching state is not reported in actionProgress
+	assert all(poc.actionProgress is None and poc.actionResult is None for poc in environment.config_service.updates)
+
+
+def test_cache_status_is_not_reported_again_if_nothing_is_downloaded(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+	environment.cache_products("prod1")
+
+	environment.cache_products("prod1")
+
+	assert environment.config_service.updates == []
+	assert environment.config_service.status("prod1") == ("cached", "1.0-1", "")
+
+
+def test_cache_status_changes_to_caching_if_files_of_cached_product_changed(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+	environment.cache_products("prod1")
+	environment.write_depot_product("prod1", b"changed content with the same version")
+
+	environment.cache_products("prod1")
+
+	assert environment.config_service.reported("prod1") == [("caching", "1.0-1"), ("cached", "1.0-1")]
+	assert environment.config_service.reported("prod2") == []
+
+
+def test_cache_status_reports_failure_and_clears_info_when_caching_succeeds_again(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+	synchronize = DepotToLocalDirectorySynchronizer.synchronize
+
+	def failing_synchronize(self: DepotToLocalDirectorySynchronizer, *args: Any, **kwargs: Any) -> None:
+		if self._productIds == ["prod1"]:
+			raise RuntimeError("download failed")
+		synchronize(self, *args, **kwargs)
+
+	with patch.object(DepotToLocalDirectorySynchronizer, "synchronize", failing_synchronize):
+		environment.cache_products("prod1")
+
+	assert environment.config_service.reported("prod1") == [("caching", "1.0-1"), ("failed", "1.0-1")]
+	status, version, info = environment.config_service.status("prod1")
+	assert (status, version) == ("failed", "1.0-1")
+	assert info is not None
+	assert "download failed" in info
+	# The action of the product cannot be processed, the action processor has no action
+	assert [poc.actionResult for poc in environment.config_service.updates if poc.productId == "prod1"] == [None, "failed"]
+	assert [poc.actionResult for poc in environment.config_service.updates if poc.productId == "opsi-script"] == [None, None]
+
+	environment.cache_products("prod1")
+
+	assert environment.config_service.status("prod1") == ("cached", "1.0-1", "")
+
+
+def test_cache_status_is_reset_for_products_that_are_no_longer_to_be_cached(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+	environment.cache_products("prod1", "prod2")
+	assert environment.config_service.status("prod2")[0] == "cached"
+
+	environment.cache_products("prod1")
+
+	assert environment.config_service.reported("prod2") == [("none", None)]
+	assert environment.config_service.status("prod2")[0] == "none"
+	assert environment.config_service.status("prod1")[0] == "cached"
+
+	# Nothing to cache at all
+	environment.cache_products()
+
+	assert environment.config_service.status("prod1")[0] == "none"
+	assert environment.config_service.status("opsi-script")[0] == "none"
+
+
+def test_cache_status_is_reset_when_cache_entries_are_deleted(cache_status_environment: CacheStatusEnvironment) -> None:
+	environment = cache_status_environment
+	environment.cache_products("prod1", "prod2")
+	environment.config_service.updates.clear()
+
+	freed_space = environment.service._freeProductCacheSpace(needed_space=1, needed_products=["opsi-script", "prod2"], strict=False)
+
+	assert freed_space > 0
+	assert [poc.productId for poc in environment.config_service.updates] == ["prod1"]
+	assert environment.config_service.status("prod1")[0] == "none"
+	assert environment.config_service.status("prod2")[0] == "cached"
+
+	environment.service.clear_cache()
+
+	assert environment.config_service.status("prod2")[0] == "none"
+	assert environment.config_service.status("opsi-script")[0] == "none"
+
+
+def test_cache_status_deletion_is_not_reported_if_config_server_does_not_support_cache_attributes(
+	cache_status_environment: CacheStatusEnvironment,
+) -> None:
+	environment = cache_status_environment
+	environment.config_service.cache_attributes_available = False
+	environment.cache_products("prod1")
+	environment.config_service.updates.clear()
+
+	environment.service.clear_cache()
+
+	assert environment.config_service.updates == []
+	assert environment.config_service.cache_attributes == {}

@@ -15,10 +15,11 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Collection, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
@@ -62,6 +63,24 @@ RETENTION_HEARTBEAT_INTERVAL_DIFF = 10.0
 MIN_HEARTBEAT_INTERVAL = 1.0
 PRODUCT_CACHING_RETRY_INTERVAL = 60.0
 logger = get_logger()
+
+
+class CacheStatusValue(StrEnum):
+	"""Values of the attribute cacheStatus of ProductOnClient."""
+
+	NONE = "none"
+	CACHING = "caching"
+	CACHED = "cached"
+	FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class CacheStatus:
+	"""Caching state of a product as reported to the config server."""
+
+	status: CacheStatusValue
+	version: str | None = None
+	info: str = ""
 
 
 class TransferSlotHeartbeat(threading.Thread):
@@ -800,6 +819,12 @@ class ProductCacheService(threading.Thread):
 
 		self._depot_source: DepotSource | None = None
 
+		# Reporting of the caching state in the cache attributes of ProductOnClient
+		self._cache_status_lock = threading.Lock()
+		self._cache_status_supported = False
+		self._reported_cache_status: dict[str, CacheStatus] = {}
+		self._action_product_ids: set[str] = set()
+
 		self._continue_event = threading.Event()
 		self._continue_event.set()
 		self._pause_event_id = 0
@@ -1018,6 +1043,7 @@ class ProductCacheService(threading.Thread):
 				self._state["cached_products"] = {}
 				self._state["products_cached"] = False
 				state.set("product_cache_service", self._state)
+			self._report_deleted_cache_entries(list(self._reported_cache_status))
 
 	def cacheProducts(
 		self,
@@ -1123,6 +1149,16 @@ class ProductCacheService(threading.Thread):
 		needed_space: The amount of space to free up in bytes.
 		needed_products: A list of product IDs that should not be deleted.
 		"""
+		deleted_product_ids: list[str] = []
+		try:
+			return self._delete_cache_entries(needed_space, needed_products, strict=strict, deleted_product_ids=deleted_product_ids)
+		finally:
+			self._report_deleted_cache_entries(deleted_product_ids)
+
+	def _delete_cache_entries(
+		self, needed_space: int, needed_products: list[str] | None, *, strict: bool, deleted_product_ids: list[str]
+	) -> int:
+		"""Delete cache entries, oldest first. The IDs of the deleted products are appended to deleted_product_ids."""
 		needed_space = to_int(needed_space)
 		if needed_space <= 0:
 			return 0
@@ -1206,6 +1242,7 @@ class ProductCacheService(threading.Thread):
 				else:
 					logger.warning("Product cache directory '%s' does not exist", delete_dir)
 				self._cache_dir_sizes.pop(delete_product.product_id, None)
+				deleted_product_ids.append(delete_product.product_id)
 				freed_space += delete_product.size
 				self._state.get("products", {}).pop(delete_product.product_id, None)
 				self._state["cached_products"].pop(delete_product.product_id, None)
@@ -1223,6 +1260,7 @@ class ProductCacheService(threading.Thread):
 		eventId = None
 
 		try:
+			self._init_cache_status_reporting()
 			includeProductIds, excludeProductIds = get_include_exclude_product_ids(
 				self.service_client,
 				config.get("cache_service", "include_product_group_ids"),
@@ -1242,6 +1280,7 @@ class ProductCacheService(threading.Thread):
 				if poc.productId not in excludeProductIds
 			]
 
+			self._action_product_ids = {productOnClient.productId for productOnClient in productOnClients}
 			for productOnClient in productOnClients:
 				if productOnClient.productId not in productIds:
 					productIds.append(productOnClient.productId)
@@ -1250,6 +1289,7 @@ class ProductCacheService(threading.Thread):
 
 			if not productIds:
 				logger.notice("No product action request set => no products to cache")
+				self._reset_cache_status(self._action_product_ids)
 			else:
 				masterDepotId = config.get("depot_server", "master_depot_id")
 
@@ -1289,6 +1329,7 @@ class ProductCacheService(threading.Thread):
 				for errorProductId in errorProductIds:
 					logger.error("ProductId: '%s' will not be cached", errorProductId)
 				productIds = [productId for productId in productIds if productId not in errorProductIds]
+				self._reset_cache_status({*productIds, *self._action_product_ids})
 
 				if not productIds:
 					logger.notice("No products left to cache.")
@@ -1361,6 +1402,121 @@ class ProductCacheService(threading.Thread):
 			self._depot_source.close()
 			self._depot_source = None
 
+	def _init_cache_status_reporting(self) -> None:
+		"""
+		Determine whether the config server supports the cache attributes and read the caching state it knows.
+
+		If it does not, the caching state is reported in actionProgress.
+		"""
+		self._action_product_ids = set()
+		with self._cache_status_lock:
+			self._reported_cache_status = {}
+			self._cache_status_supported = bool(self.service_client.cache_attributes_available)
+			if not self._cache_status_supported:
+				logger.info("The config server does not support the cache attributes, reporting the caching state in actionProgress")
+				return
+
+			for product_on_client in self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
+				attributes=["cacheStatus", "cacheVersion", "cacheInfo"],
+				productType="LocalbootProduct",
+				clientId=config.get("global", "host_id"),
+				cacheStatus=[CacheStatusValue.CACHING, CacheStatusValue.CACHED, CacheStatusValue.FAILED],
+			):
+				self._reported_cache_status[product_on_client.productId] = CacheStatus(
+					CacheStatusValue(product_on_client.cacheStatus), product_on_client.cacheVersion, product_on_client.cacheInfo or ""
+				)
+
+	def _report_cache_status(self, product_id: str, status: CacheStatusValue, *, version: str | None = None, info: str = "") -> None:
+		"""
+		Report the caching state of a product, if it differs from the state that was reported last.
+
+		The status, the version and the info are written in one update.
+		The info is only used for failures, the version is not used for the status none.
+		"""
+		with self._cache_status_lock:
+			reported = self._reported_cache_status.get(product_id)
+			if status == CacheStatusValue.NONE:
+				version = None
+			elif version is None and reported:
+				# E.g. caching failed before the version was determined
+				version = reported.version
+			if status != CacheStatusValue.FAILED:
+				info = ""
+			elif len(info) > 255:
+				info = f"{info[:254]}…"
+
+			new_status = CacheStatus(status, version, info)
+			if (reported or CacheStatus(CacheStatusValue.NONE)) == new_status:
+				return
+
+			attributes: dict[str, Any] = {"cacheStatus": status.value, "cacheInfo": info}
+			if version:
+				attributes["cacheVersion"] = version
+			if status == CacheStatusValue.FAILED and product_id in self._action_product_ids:
+				attributes["actionResult"] = "failed"
+			self.service_client.productOnClient_updateObjects(  # ty: ignore[missing-attribute]
+				[
+					ProductOnClient(
+						productId=product_id,
+						productType="LocalbootProduct",
+						clientId=config.get("global", "host_id"),
+						**attributes,
+					)
+				]
+			)
+			if status == CacheStatusValue.NONE:
+				self._reported_cache_status.pop(product_id, None)
+			else:
+				self._reported_cache_status[product_id] = new_status
+
+	def _report_cache_state_change(self, product_id: str, key: str, value: Any) -> None:
+		"""Report the caching state that results from a change of the state of a product."""
+		product_state = self._state["products"].get(product_id, {})
+		version = None
+		if product_state.get("productVersion") and product_state.get("packageVersion"):
+			version = f"{product_state['productVersion']}-{product_state['packageVersion']}"
+
+		# The start is reported when the version is known and files have to be downloaded
+		if key == "completed" and value:
+			self._report_cache_status(product_id, CacheStatusValue.CACHED, version=version)
+		elif key == "failure" and value is not None:
+			self._report_cache_status(product_id, CacheStatusValue.FAILED, version=version, info=str(value))
+
+	def _report_caching(self, product_id: str, version: str) -> None:
+		"""Report that a product is being cached, if the config server supports the cache attributes."""
+		if self._cache_status_supported:
+			self._report_cache_status(product_id, CacheStatusValue.CACHING, version=version)
+
+	def _reset_cache_status(self, wanted_product_ids: Collection[str]) -> None:
+		"""
+		Reset the reported caching state of all products that are no longer to be cached.
+
+		Errors are logged, they must not prevent the caching of products.
+		"""
+		with self._cache_status_lock:
+			unwanted_product_ids = [product_id for product_id in self._reported_cache_status if product_id not in wanted_product_ids]
+		for product_id in unwanted_product_ids:
+			try:
+				self._report_cache_status(product_id, CacheStatusValue.NONE)
+			except Exception as err:
+				logger.warning("Failed to reset the caching state of product '%s': %s", product_id, err)
+
+	def _report_deleted_cache_entries(self, product_ids: Iterable[str]) -> None:
+		"""
+		Reset the reported caching state of products whose cache entry has been deleted.
+
+		Errors are logged. The next caching run corrects the state if the config server cannot be reached.
+		"""
+		if not self._cache_status_supported:
+			return
+		for product_id in product_ids:
+			if product_id not in self._reported_cache_status:
+				continue
+			try:
+				self._report_cache_status(product_id, CacheStatusValue.NONE)
+			except Exception as err:
+				logger.warning("Failed to reset the caching state of product '%s': %s", product_id, err)
+
 	def _setProductCacheState(self, productId: str, key: str, value: Any, updateProductOnClient: bool = True) -> None:
 		if "products" not in self._state:
 			self._state["products"] = {}
@@ -1368,7 +1524,16 @@ class ProductCacheService(threading.Thread):
 			self._state["products"][productId] = {}
 
 		self._state["products"][productId][key] = value
+		if key == "failure" and value is not None:
+			self._state["products"][productId]["completed"] = None
 		state.set("product_cache_service", self._state)
+		if not updateProductOnClient:
+			return
+
+		if self._cache_status_supported:
+			self._report_cache_state_change(productId, key, value)
+			return
+
 		actionProgress = None
 		actionResult = None
 
@@ -1377,13 +1542,12 @@ class ProductCacheService(threading.Thread):
 		elif key == "completed":
 			actionProgress = "cached"
 		elif key == "failure" and value is not None:
-			self._state["products"][productId]["completed"] = None
 			actionProgress = f"Cache failure: {value}"
 			if len(actionProgress) > 250:
 				actionProgress = f"{actionProgress[:249]}…"
 			actionResult = "failed"
 
-		if actionProgress and updateProductOnClient:
+		if actionProgress:
 			self.service_client.productOnClient_updateObjects(  # ty: ignore[missing-attribute]
 				[
 					ProductOnClient(
@@ -1503,6 +1667,10 @@ class ProductCacheService(threading.Thread):
 			self._setProductCacheState(productId, "productVersion", products[0].productVersion, updateProductOnClient=False)
 			self._setProductCacheState(productId, "packageVersion", products[0].packageVersion, updateProductOnClient=False)
 			self._setProductCacheState(productId, "name", products[0].name, updateProductOnClient=False)
+			# If the product is already reported as cached in this version, the report is postponed until files have to be downloaded
+			reported = self._reported_cache_status.get(productId)
+			if not (reported and reported.status == CacheStatusValue.CACHED and reported.version == product_version):
+				self._report_caching(productId, product_version)
 
 			# 7zip--rfc156094_24.09-1.opsi
 			base_product_id = productId.split("--")[0]
@@ -1613,6 +1781,7 @@ class ProductCacheService(threading.Thread):
 				maxBandwidth=self._max_bandwidth,
 				dynamicBandwidth=self._dynamic_andwidth,
 				continue_event=self._continue_event,
+				download_started=lambda: self._report_caching(productId, product_version),
 			)
 			productSynchronizer.synchronize(
 				productProgressObserver=self._product_progress_observer, overallProgressObserver=self._overall_progress_observer
