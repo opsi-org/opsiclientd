@@ -210,7 +210,7 @@ def test_failed_recache_invalidates_previous_inventory(smart_product_cache: Prod
 	monkeypatch.setitem(OpsiclientdConfig()._config["global"], "host_id", "client.opsi.test")
 	with (
 		patch.object(ProductCacheService, "service_client", new_callable=PropertyMock, return_value=MagicMock()),
-		patch.object(cache, "_getRepository", side_effect=OSError("depot unavailable")),
+		patch.object(cache, "_get_depot_source", side_effect=OSError("depot unavailable")),
 		pytest.raises(OSError, match="depot unavailable"),
 	):
 		cache._cacheProduct(product.id, [product.id])
