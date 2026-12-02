@@ -587,6 +587,7 @@ class Opsiclientd(EventListener, threading.Thread):
 		self._running = True
 		self._opsiclientdRunningEventId = None
 
+		config.readConfigFile()
 		try:
 			state.start()
 		except Exception as err:
@@ -596,7 +597,6 @@ class Opsiclientd(EventListener, threading.Thread):
 		except Exception as err:
 			logger.exception("Failed to start timeline: %s", err)
 
-		config.readConfigFile()
 		try:
 			restart_marker_config = config.check_restart_marker()
 			if restart_marker_config and RUNNING_ON_WINDOWS:

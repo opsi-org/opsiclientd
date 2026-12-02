@@ -866,6 +866,7 @@ class Config:
 		event: Event | None = None,
 		productIds: list[str] | None = None,
 		masterOnly: bool = False,
+		use_product_cache: bool = False,
 	) -> None:
 		assert mode in ("mount", "sync")
 		productIds = to_product_id_list(productIds or [])
@@ -873,7 +874,7 @@ class Config:
 		logger.notice("Selecting depot for products %s", productIds)
 		logger.notice("MasterOnly --> '%s'", masterOnly)
 
-		if event and event.eventConfig.useCachedProducts:
+		if use_product_cache or (event and event.eventConfig.useCachedProducts):
 			cacheDepotDir = os.path.join(self.get("cache_service", "storage_dir"), "depot").replace("\\", "/").replace("//", "/")
 			logger.notice("Using depot cache: %s", cacheDepotDir)
 			self.set_temporary_depot_path(cacheDepotDir)
@@ -959,6 +960,13 @@ class Config:
 		if config_states.get("clientconfig.smart_cache"):
 			smart_cache = bool(config_states["clientconfig.smart_cache"][0])
 			logger.info("SmartCache WAN is set to %s", smart_cache)
+
+		# State imports Config, so defer this import to avoid a circular import.
+		from opsiclientd.State import State
+
+		state = State()
+		state.initialize()
+		state.set("smart_cache_active", bool(smart_cache))
 
 		if not smart_cache:
 			logger.info("SmartCache WAN is disabled")

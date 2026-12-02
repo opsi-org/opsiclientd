@@ -503,11 +503,15 @@ class EventProcessingThread(threading.Thread):
 				dirname.lstrip(os.sep)
 				dirname.lstrip("install" + os.sep)
 				dirname.lstrip(os.sep)
+				if self.isLoginEvent and state.get("smart_cache_active", False):
+					dirname = dirname.replace("\\", "/").lstrip("/").removeprefix("install/")
 				actionProcessorRemoteDir = os.path.join(self.opsiclientd.getCacheService().getProductCacheDir(), dirname)
 				commonname = config.get("action_processor", "remote_common_dir")
 				commonname.lstrip(os.sep)
 				commonname.lstrip("install" + os.sep)
 				commonname.lstrip(os.sep)
+				if self.isLoginEvent and state.get("smart_cache_active", False):
+					commonname = commonname.replace("\\", "/").lstrip("/").removeprefix("install/")
 				actionProcessorCommonDir = os.path.join(self.opsiclientd.getCacheService().getProductCacheDir(), commonname)
 				logger.notice(
 					"Updating action processor from local cache '%s' (common dir '%s')", actionProcessorRemoteDir, actionProcessorCommonDir
@@ -606,6 +610,8 @@ class EventProcessingThread(threading.Thread):
 
 		except Exception as err:
 			logger.exception("Failed to update action processor: %s", err)
+			if self.isLoginEvent and state.get("smart_cache_active", False):
+				raise
 
 	def updateActionProcessorUnified(self, actionProcessorRemoteDir: str, actionProcessorCommonDir: str) -> None:
 		actionProcessorFilename = config.get("action_processor", "filename")
@@ -772,6 +778,7 @@ class EventProcessingThread(threading.Thread):
 
 			userLoginScripts = []
 			productInfo: list[ProductInfo] = []
+			login_products: list[Product] = []
 			for productOnDepot in self.service_client.productOnDepot_getIdents(  # ty: ignore[missing-attribute]
 				productType="LocalbootProduct", depotId=depotId, returnType="dict"
 			):
@@ -792,6 +799,7 @@ class EventProcessingThread(threading.Thread):
 				)
 				userLoginScripts.append(os.path.join(productDir, product.userLoginScript))
 				productInfo.append(ProductInfo(product.id, product.productVersion, product.packageVersion, product.name or ""))
+				login_products.append(product)
 
 			if not userLoginScripts:
 				logger.notice("No user login script found, nothing to do")
@@ -804,11 +812,31 @@ class EventProcessingThread(threading.Thread):
 			# Be sure to escape backslashes in the username
 			user = re.sub(r"\\+", r"\\\\", str(user))
 			additionalParams = f'/usercontext "{user}" /normalwindow'
-			self.runActions(productInfo, additionalParams)
+			if state.get("smart_cache_active", False):
+				assert self.opsiclientd
+				installed_product_ids = {
+					poc.productId
+					for poc in self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
+						clientId=config.get("global", "host_id"),
+						productType="LocalbootProduct",
+						installationStatus="installed",
+						productId=[product.id for product in login_products],
+						attributes=["productId"],
+					)
+				}
+				with self.opsiclientd.getCacheService().use_cached_login_products(
+					[product for product in login_products if product.id in installed_product_ids]
+				):
+					self.runActions(productInfo, additionalParams)
+			else:
+				self.runActions(productInfo, additionalParams)
 
 		except Exception as err:
 			logger.exception("Failed to process login actions: %s", err)
 			self.setStatusMessage(_("Failed to process login actions: %s") % to_string(err))
+			if state.get("smart_cache_active", False):
+				self._should_cancel = True
+				raise
 
 	def processProductActionRequests(self) -> None:
 		self.setStatusMessage(_("Getting action requests from config service"))
@@ -1052,7 +1080,13 @@ class EventProcessingThread(threading.Thread):
 
 		try:
 			assert self.opsiclientd
-			config.selectDepotserver(configService=self.service_client, mode="mount", event=self.event, productIds=productIds)
+			smart_cache_login = self.isLoginEvent and state.get("smart_cache_active", False)
+			if smart_cache_login:
+				config.selectDepotserver(
+					configService=self.service_client, mode="mount", event=self.event, productIds=productIds, use_product_cache=True
+				)
+			else:
+				config.selectDepotserver(configService=self.service_client, mode="mount", event=self.event, productIds=productIds)
 			if not additionalParams:
 				additionalParams = ""
 			if not self.event.getActionProcessorCommand():
@@ -1106,20 +1140,21 @@ class EventProcessingThread(threading.Thread):
 
 			depotServerUsername = ""
 			depotServerPassword = ""
-			try:
-				(depotServerUsername, depotServerPassword) = config.getDepotserverCredentials(configService=self.service_client)
-			except Exception:
-				if not self.event.eventConfig.useCachedProducts:
-					raise
-				logger.exception("Failed to get depotserver credentials, continuing because event uses cached products")
-				depotServerUsername = "pcpatch"
+			if not smart_cache_login:
+				try:
+					(depotServerUsername, depotServerPassword) = config.getDepotserverCredentials(configService=self.service_client)
+				except Exception:
+					if not self.event.eventConfig.useCachedProducts:
+						raise
+					logger.exception("Failed to get depotserver credentials, continuing because event uses cached products")
+					depotServerUsername = "pcpatch"
 
-			if not RUNNING_ON_WINDOWS:
+			if not RUNNING_ON_WINDOWS and not smart_cache_login:
 				self.mountDepotShare()
 
 			# Update action processor
 			if self.event.eventConfig.updateActionProcessor:
-				if RUNNING_ON_WINDOWS:
+				if RUNNING_ON_WINDOWS and not smart_cache_login:
 					self.mountDepotShare()
 				self.updateActionProcessor()
 				if RUNNING_ON_WINDOWS:
@@ -1999,7 +2034,11 @@ class EventProcessingThread(threading.Thread):
 					if self.event.eventConfig.syncConfigToServer or self.event.eventConfig.syncConfigFromServer:
 						self.sync_config(wait_for_ending=shutdown_or_reboot)
 
-					if self.event.eventConfig.cacheProducts and not self.event.eventConfig.useCachedProducts:
+					if (
+						self.event.eventConfig.cacheProducts
+						and not self.event.eventConfig.useCachedProducts
+						and not (self.isLoginEvent and state.get("smart_cache_active", False))
+					):
 						self.cache_products(wait_for_ending=shutdown_or_reboot)
 
 				finally:

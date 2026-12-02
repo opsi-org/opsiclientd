@@ -10,9 +10,12 @@ test_control_pipe
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Iterator
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from opsi.logging import LOG_INFO, use_logging_config
@@ -29,7 +32,13 @@ from opsi.opsi.service.model.object import (
 )
 
 from opsiclientd.Config import Config as OpsiclientdConfig
-from opsiclientd.nonfree.CacheService import CacheService, ProductCacheService
+from opsiclientd.EventProcessing import EventProcessingThread
+from opsiclientd.nonfree.CacheService import (
+	CacheService,
+	ProductCacheException,
+	ProductCacheInsufficientCacheSpaceException,
+	ProductCacheService,
+)
 from opsiclientd.State import State
 from opsiclientd.utils import DiskSpaceUsage, get_directory_size
 
@@ -54,6 +63,305 @@ def test_product_cache_completed_false_if_product_failed() -> None:
 
 	with patch("opsiclientd.nonfree.CacheService.config.get", side_effect=lambda section, key=None, default=None: "depot1.opsi.test"):
 		assert cache_service.productCacheCompleted(service_client, ["prod1"]) is False
+
+
+@pytest.fixture
+def smart_product_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ProductCacheService]:
+	monkeypatch.setitem(State()._state, "smart_cache_active", True)
+
+	def update_config(cache: ProductCacheService) -> None:
+		cache._storage_dir = tmp_path
+		cache._temp_dir = tmp_path / "tmp"
+		cache._product_cache_dir = tmp_path / "depot"
+		cache._product_cache_target_size = 0
+		cache._product_cache_max_size = 1_000_000
+		cache._min_free_disk_space = 0
+
+	with (
+		patch.object(ProductCacheService, "_updateConfig", update_config),
+		patch("opsiclientd.nonfree.CacheService.state") as cache_state,
+	):
+		cache_state.get.side_effect = lambda name, default=None: State().get(name, default) if name == "smart_cache_active" else {}
+		cache = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
+		yield cache
+
+
+def add_cached_login_test_product(cache: ProductCacheService, product_id: str, script: str | None, mtime: int) -> Product:
+	product = LocalbootProduct(id=product_id, productVersion="1", packageVersion="1", userLoginScript=script)
+	product_dir = cache._product_cache_dir / product_id
+	product_dir.mkdir()
+	(product_dir / (script or "setup.ins")).write_text("content", encoding="utf-8")
+	(product_dir / "payload.bin").write_text("payload", encoding="utf-8")
+	manifest = create_package_content_file(product_dir)
+	os.utime(manifest, (mtime, mtime))
+	cache._state["cached_products"][product_id] = {
+		"productVersion": product.productVersion,
+		"packageVersion": product.packageVersion,
+		"userLoginScript": script,
+		"completed": 1,
+	}
+	cache.update_cache_dir_sizes(force=True)
+	return product
+
+
+def test_smart_cache_retention_priority_and_hard_limit(smart_product_cache: ProductCacheService) -> None:
+	cache = smart_product_cache
+	add_cached_login_test_product(cache, "login", "login.ins", 1)
+	add_cached_login_test_product(cache, "ordinary", None, 2)
+	add_cached_login_test_product(cache, "needed--variant", None, 3)
+	cache._product_cache_target_size = cache.get_cache_dir_size("login") + cache.get_cache_dir_size("needed--variant")
+	cache.trimProductCache(needed_products=["needed"])
+	assert {p.name for p in cache._product_cache_dir.iterdir()} == {"needed--variant", "login"}
+
+	add_cached_login_test_product(cache, "ordinary", "", 2)
+	ordinary_size = cache.get_cache_dir_size("ordinary")
+	cache._freeProductCacheSpace(ordinary_size, needed_products=["needed"])
+	assert not (cache._product_cache_dir / "ordinary").exists()
+	assert (cache._product_cache_dir / "login").exists()
+	cache._freeProductCacheSpace(cache.get_cache_dir_size("login"), needed_products=["needed"])
+	assert not (cache._product_cache_dir / "login").exists()
+	with pytest.raises(ProductCacheInsufficientCacheSpaceException):
+		cache._freeProductCacheSpace(1, needed_products=["needed"])
+
+
+def test_smart_cache_preserves_oldest_first_within_priority(smart_product_cache: ProductCacheService) -> None:
+	cache = smart_product_cache
+	add_cached_login_test_product(cache, "login-old", "login.ins", 1)
+	add_cached_login_test_product(cache, "login-new", "login.ins", 2)
+	add_cached_login_test_product(cache, "ordinary-old", None, 3)
+	add_cached_login_test_product(cache, "ordinary-new", None, 4)
+	cache._freeProductCacheSpace(cache.get_cache_dir_size("ordinary-old"))
+	assert not (cache._product_cache_dir / "ordinary-old").exists()
+	assert (cache._product_cache_dir / "ordinary-new").exists()
+	cache._freeProductCacheSpace(cache.get_cache_dir_size("ordinary-new"))
+	cache._freeProductCacheSpace(cache.get_cache_dir_size("login-old"))
+	assert not (cache._product_cache_dir / "login-old").exists()
+	assert (cache._product_cache_dir / "login-new").exists()
+
+
+def test_cleanup_unknown_metadata_and_non_smart_behavior(smart_product_cache: ProductCacheService, monkeypatch: pytest.MonkeyPatch) -> None:
+	cache = smart_product_cache
+	add_cached_login_test_product(cache, "unknown", "login.ins", 1)
+	add_cached_login_test_product(cache, "ordinary", None, 2)
+	cache._state["cached_products"].pop("unknown")
+	cache.trimProductCache()
+	assert (cache._product_cache_dir / "unknown").exists()
+	assert not (cache._product_cache_dir / "ordinary").exists()
+	monkeypatch.setitem(State()._state, "smart_cache_active", False)
+	cache.trimProductCache()
+	assert not (cache._product_cache_dir / "unknown").exists()
+
+
+def test_login_cache_inventory_survives_reset_and_restart(smart_product_cache: ProductCacheService) -> None:
+	cache = smart_product_cache
+	product = add_cached_login_test_product(cache, "login", "login.ins", 1)
+	service = MagicMock()
+	service.productOnClient_getObjects.return_value = []
+	with (
+		patch.object(ProductCacheService, "_updateConfig"),
+		patch.object(ProductCacheService, "service_client", new_callable=PropertyMock, return_value=service),
+		patch("opsiclientd.nonfree.CacheService.get_include_exclude_product_ids", return_value=([], [])),
+		patch("opsiclientd.nonfree.CacheService.add_products_from_setup_after_install", return_value=[]),
+	):
+		cache._cacheProducts()
+	assert cache._state["products"] == {}
+	saved_state = deepcopy(cache._state)
+
+	def update_config(instance: ProductCacheService) -> None:
+		instance._storage_dir = cache._storage_dir
+		instance._temp_dir = cache._temp_dir
+		instance._product_cache_dir = cache._product_cache_dir
+		instance._product_cache_target_size = cache._product_cache_target_size
+		instance._product_cache_max_size = cache._product_cache_max_size
+		instance._min_free_disk_space = cache._min_free_disk_space
+
+	with (
+		patch("opsiclientd.nonfree.CacheService.state") as cache_state,
+		patch.object(ProductCacheService, "_updateConfig", update_config),
+	):
+		cache_state.get.return_value = saved_state
+		restarted = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
+		with restarted.use_cached_login_products([product]):
+			pass
+
+
+def test_legacy_inventory_metadata_uses_cached_version(smart_product_cache: ProductCacheService) -> None:
+	cache = smart_product_cache
+	product = add_cached_login_test_product(cache, "login--variant", "login.ins", 1)
+	cache._state["cached_products"][product.id].pop("userLoginScript")
+	service = MagicMock()
+	service.product_getObjects.return_value = [
+		LocalbootProduct(id=product.id, productVersion="2", packageVersion="1"),
+		product,
+	]
+	with patch.object(ProductCacheService, "service_client", new_callable=PropertyMock, return_value=service):
+		metadata = cache._cached_product_metadata(product.id)
+		assert metadata is not None
+		assert metadata["userLoginScript"] == "login.ins"
+	service.product_getObjects.assert_called_once_with(
+		id=product.id, productVersion="1", packageVersion="1", attributes=["id", "productVersion", "packageVersion", "userLoginScript"]
+	)
+
+
+def test_failed_recache_invalidates_previous_inventory(smart_product_cache: ProductCacheService, monkeypatch: pytest.MonkeyPatch) -> None:
+	cache = smart_product_cache
+	product = add_cached_login_test_product(cache, "login", "login.ins", 1)
+	cache._state["products"] = {"login": deepcopy(cache._state["cached_products"]["login"])}
+	monkeypatch.setitem(OpsiclientdConfig()._config["global"], "host_id", "client.opsi.test")
+	with (
+		patch.object(ProductCacheService, "service_client", new_callable=PropertyMock, return_value=MagicMock()),
+		patch.object(cache, "_get_depot_source", side_effect=OSError("depot unavailable")),
+		pytest.raises(OSError, match="depot unavailable"),
+	):
+		cache._cacheProduct(product.id, [product.id])
+	assert product.id not in cache._state["cached_products"]
+	assert cache._state["products"][product.id]["completed"] is None
+
+
+@pytest.mark.parametrize("problem", ["missing", "incomplete", "failed", "version", "script", "file", "other-file", "manifest"])
+def test_unusable_login_product_is_rejected(smart_product_cache: ProductCacheService, problem: str) -> None:
+	cache = smart_product_cache
+	product = add_cached_login_test_product(cache, "login", "login.ins", 1)
+	entry = cache._state["cached_products"]["login"]
+	if problem == "missing":
+		cache._state["cached_products"].pop("login")
+	elif problem == "incomplete":
+		entry["completed"] = None
+	elif problem == "failed":
+		entry["failure"] = "download failed"
+	elif problem == "version":
+		entry["productVersion"] = "2"
+	elif problem == "script":
+		(cache._product_cache_dir / "login" / "login.ins").unlink()
+	elif problem == "file":
+		(cache._product_cache_dir / "login" / "login.ins").write_text("x", encoding="utf-8")
+	elif problem == "other-file":
+		(cache._product_cache_dir / "login" / "payload.bin").unlink()
+	else:
+		(cache._product_cache_dir / "login" / "login.files").unlink()
+	with pytest.raises(ProductCacheException, match="login:"), cache.use_cached_login_products([product]):
+		pytest.fail("Invalid cache was accepted")
+
+
+def test_login_cache_lock_prevents_cleanup(smart_product_cache: ProductCacheService) -> None:
+	cache = smart_product_cache
+	product = add_cached_login_test_product(cache, "login", "login.ins", 1)
+	started = threading.Event()
+	finished = threading.Event()
+
+	def cleanup() -> None:
+		started.set()
+		cache.clear_cache()
+		finished.set()
+
+	with cache.use_cached_login_products([product]):
+		thread = threading.Thread(target=cleanup)
+		thread.start()
+		assert started.wait(2)
+		assert not finished.wait(0.1)
+		assert (cache._product_cache_dir / "login").exists()
+	thread.join(timeout=2)
+	assert finished.is_set()
+
+
+def test_smart_login_validates_all_products_before_running(
+	smart_product_cache: ProductCacheService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	cache = smart_product_cache
+	first = add_cached_login_test_product(cache, "first", "login.ins", 1)
+	second = add_cached_login_test_product(cache, "second", "login.ins", 2)
+	thread = EventProcessingThread.__new__(EventProcessingThread)
+	thread.opsiclientd = MagicMock()
+	thread.event = MagicMock()
+	thread.event.eventInfo = {"User": "testuser"}
+	thread.setStatusMessage = MagicMock()
+	thread.runActions = MagicMock()
+	thread._should_cancel = False
+	thread.opsiclientd.getCacheService.return_value.use_cached_login_products = cache.use_cached_login_products
+	service = MagicMock()
+	service.product_getObjects.return_value = [first, second]
+	service.configState_getClientToDepotserver.return_value = [{"depotId": "depot.test"}]
+	service.productOnDepot_getIdents.return_value = [
+		{"productId": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion}
+		for product in (first, second)
+	]
+	service.productOnClient_getObjects.return_value = [
+		ProductOnClient(productId=product.id, productType="LocalbootProduct", clientId="client.opsi.test", installationStatus="installed")
+		for product in (first, second)
+	]
+	with (
+		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service),
+		patch("opsiclientd.EventProcessing.logger.exception") as log_exception,
+	):
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		thread.runActions.reset_mock()
+		(cache._product_cache_dir / "second" / "login.ins").unlink()
+		with pytest.raises(ProductCacheException, match="second"):
+			thread.processUserLoginActions()
+		assert "second" in str(log_exception.call_args)
+		thread.runActions.assert_not_called()
+		assert thread._should_cancel
+		service.product_getObjects.return_value = []
+		thread.processUserLoginActions()
+		thread.runActions.assert_not_called()
+		monkeypatch.setitem(State()._state, "smart_cache_active", False)
+		service.product_getObjects.return_value = [first, second]
+		service.productOnClient_getObjects.reset_mock()
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		service.productOnClient_getObjects.assert_not_called()
+
+
+def test_smart_login_ignores_products_not_installed_on_client(
+	smart_product_cache: ProductCacheService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	cache = smart_product_cache
+	installed = add_cached_login_test_product(cache, "installed", "login.ins", 1)
+	not_installed = LocalbootProduct(id="not-installed", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	unknown = LocalbootProduct(id="unknown", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	no_state = LocalbootProduct(id="no-state", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	products = [installed, not_installed, unknown, no_state]
+	thread = EventProcessingThread.__new__(EventProcessingThread)
+	thread.opsiclientd = MagicMock()
+	thread.event = MagicMock()
+	thread.event.eventInfo = {"User": "testuser"}
+	thread.setStatusMessage = MagicMock()
+	thread.runActions = MagicMock()
+	thread._should_cancel = False
+	thread.opsiclientd.getCacheService.return_value.use_cached_login_products = cache.use_cached_login_products
+	service = MagicMock()
+	service.product_getObjects.return_value = products
+	service.configState_getClientToDepotserver.return_value = [{"depotId": "depot.test"}]
+	service.productOnDepot_getIdents.return_value = [
+		{"productId": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion}
+		for product in products
+	]
+	service.productOnClient_getObjects.return_value = [
+		ProductOnClient(productId=installed.id, productType="LocalbootProduct", clientId="client.opsi.test", installationStatus="installed")
+	]
+	monkeypatch.setitem(OpsiclientdConfig()._config["global"], "host_id", "client.opsi.test")
+	with patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service):
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		assert [product.id for product in thread.runActions.call_args.args[0]] == [product.id for product in products]
+		service.productOnClient_getObjects.assert_called_once_with(
+			clientId="client.opsi.test",
+			productType="LocalbootProduct",
+			installationStatus="installed",
+			productId=[product.id for product in products],
+			attributes=["productId"],
+		)
+		thread.runActions.reset_mock()
+		service.productOnClient_getObjects.return_value = []
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		thread.runActions.reset_mock()
+		service.productOnClient_getObjects.side_effect = RuntimeError("service unavailable")
+		with pytest.raises(RuntimeError, match="service unavailable"):
+			thread.processUserLoginActions()
+		thread.runActions.assert_not_called()
+		assert thread._should_cancel
 
 
 def test_cache_product(tmp_path: Path) -> None:
@@ -241,6 +549,8 @@ def test_cache_product(tmp_path: Path) -> None:
 
 		product_cache_service._cacheProducts()
 		assert len(product_cache_service.last_errors) == 0
+		assert product_cache_service._state["cached_products"][products[1].id]["productVersion"] == products[1].productVersion
+		assert product_cache_service._state["cached_products"][products[1].id]["completed"]
 
 		assert len(service_client.updated_pocs) == 4
 		assert service_client.updated_pocs[0].productId == products[0].id
