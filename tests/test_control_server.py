@@ -19,6 +19,7 @@ from unittest.mock import mock_open, patch
 import pytest
 import requests
 from httpx import HTTPStatusError
+from opsi.exception import OpsiServiceConnectionError, OpsiServicePermissionError
 from opsi.logging import LOG_INFO, use_logging_config
 from opsi.opsi.service.model.object import ProductOnClient, serialize
 from opsi.system.info import is_macos
@@ -28,8 +29,11 @@ from opsiclientd import __version__
 from opsiclientd.Events.Utilities.Configs import getEventConfigs
 from opsiclientd.Events.Utilities.Generators import createEventGenerators
 from opsiclientd.Opsiclientd import Opsiclientd
+from opsiclientd.webserver.application.kiosk import (
+	get_webkiosk_launch_url,
+)
 from opsiclientd.webserver.application.log_viewer import LogReaderThread
-from opsiclientd.webserver.application.middleware import REDIRECTS
+from opsiclientd.webserver.application.middleware import REDIRECTS, is_local_kiosk_path, unauthenticated_access_allowed
 from opsiclientd.webserver.rpc.control import ControlInterface, get_cache_service_interface
 
 from .utils import Config, OpsiclientdTestClient, default_config, get_test_client, opsiclientd_auth, opsiclientd_url, test_client  # noqa
@@ -65,7 +69,7 @@ def test_run_on_shutdown(trigger: str | None, via_rpc: bool, expected: bool) -> 
 	event_configs = {"on_shutdown": {"name": "on_shutdown", "active": True}}
 
 	with (
-		patch("opsiclientd.Opsiclientd.System") as system,
+		patch("opsiclientd.Opsiclientd.power") as power,
 		patch("opsiclientd.Opsiclientd.notify_posix_terminals"),
 		patch("opsiclientd.webserver.rpc.control.getEventConfigs", return_value=event_configs),
 		patch("opsiclientd.webserver.rpc.control.time.sleep"),
@@ -78,13 +82,13 @@ def test_run_on_shutdown(trigger: str | None, via_rpc: bool, expected: bool) -> 
 				control_interface.shutdown()
 			else:
 				ocd.shutdownMachine(0)
-			system.shutdown.assert_called_once()
+			power.shutdown.assert_called_once()
 		elif trigger == "reboot":
 			if via_rpc:
 				control_interface.reboot()
 			else:
 				ocd.rebootMachine(0)
-			system.reboot.assert_called_once()
+			power.reboot.assert_called_once()
 
 		assert control_interface.runOnShutdown() is expected
 		if expected:
@@ -99,6 +103,106 @@ def test_redirect(test_client: OpsiclientdTestClient) -> None:  # noqa
 			response = client.get(path, follow_redirects=False)
 			assert response.status_code == 301
 			assert response.headers["location"] == redirect
+
+
+def test_webkiosk_launch_redirect(test_client: OpsiclientdTestClient) -> None:  # noqa
+	with (
+		patch(
+			"opsiclientd.webserver.application.kiosk.get_webkiosk_launch_url",
+			return_value="https://opsi.example.test/addons/webkiosk/app/#ticket=once",
+		) as get_launch_url,
+		test_client as client,
+	):
+		headers = {
+			"Host": "localhost:4441",
+			"Sec-Fetch-Site": "same-origin",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "document",
+		}
+		response = client.get("/webkiosk/launch", headers=headers, follow_redirects=False)
+		assert response.status_code == 303
+		assert response.headers["cache-control"] == "no-store"
+		assert response.headers["location"] == "https://opsi.example.test/addons/webkiosk/app/#ticket=once"
+		repeated_response = client.get("/webkiosk/launch", headers=headers, follow_redirects=False)
+		assert repeated_response.status_code == 303
+		assert get_launch_url.call_count == 2
+
+
+@pytest.mark.parametrize(
+	"fetch_headers",
+	(
+		{"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+		{"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"},
+		{"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
+		{"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Fetch-Site": "cross-site"},
+		{},
+	),
+)
+def test_webkiosk_launch_rejects_non_document_requests(
+	fetch_headers: dict[str, str],
+) -> None:
+	with (
+		patch("opsiclientd.webserver.application.kiosk.get_webkiosk_launch_url") as get_launch_url,
+		get_test_client() as client,
+	):
+		response = client.get(
+			"/webkiosk/launch",
+			headers={"Host": "localhost:4441", **fetch_headers},
+			follow_redirects=False,
+		)
+		assert response.status_code == 403
+		assert response.headers["cache-control"] == "no-store"
+		get_launch_url.assert_not_called()
+
+
+@pytest.mark.parametrize(
+	"failure",
+	(
+		RuntimeError("invalid response or missing addon"),
+		OpsiServiceConnectionError("server unavailable"),
+		OpsiServicePermissionError("opsiconfd returned 403"),
+	),
+)
+def test_webkiosk_launch_failure_returns_html(test_client: OpsiclientdTestClient, failure: Exception) -> None:  # noqa
+	with (
+		patch(
+			"opsiclientd.webserver.application.kiosk.get_webkiosk_launch_url",
+			side_effect=failure,
+		),
+		test_client as client,
+	):
+		response = client.get(
+			"/webkiosk/launch",
+			headers={
+				"Host": "localhost:4441",
+				"Sec-Fetch-Site": "same-origin",
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		)
+		assert response.status_code == 503
+		assert response.headers["content-type"].startswith("text/html")
+		assert response.headers["cache-control"] == "no-store"
+		assert "OPSI-Web-Kiosk unavailable" in response.text
+
+
+@pytest.mark.parametrize(("kiosk_enabled", "expected"), [(True, True), (False, False)])
+def test_index_kiosk_link_follows_feature_setting(test_client: OpsiclientdTestClient, kiosk_enabled: bool, expected: bool) -> None:  # noqa: F811
+	def config_value(section: str, key: str) -> str | bool:
+		if (section, key) == ("control_server", "kiosk_api_active"):
+			return kiosk_enabled
+		if (section, key) == ("global", "host_id"):
+			return "test-client.opsi.test"
+		raise AssertionError(f"Unexpected config lookup: {section}.{key}")
+
+	with (
+		patch("opsiclientd.webserver.application.index.config.get", side_effect=config_value),
+		test_client as client,
+	):
+		html = client.get("/").text
+		assert ("/webkiosk/launch" in html) is expected
+		if expected:
+			assert 'href="/webkiosk/launch"' in html
 
 
 def test_auth_direct(test_client: OpsiclientdTestClient, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
@@ -219,6 +323,111 @@ def test_kiosk_auth(default_config: Config, test_client: OpsiclientdTestClient) 
 			client.jsonrpc20(path="/kiosk", method="getClientId", params=[], id="1", headers={"x-forwarded-for": "127.0.0.1"})
 
 
+def test_get_web_kiosk_launch_url_uses_ticket_from_main_service() -> None:
+	class FakeServiceClient:
+		base_url = "https://opsi.example.test:4447"
+		response_content = b'{"ticket": "single-use /+"}'
+
+		def post(
+			self,
+			path: str,
+			*,
+			headers: dict[str, str],
+			connect_timeout: float | None = None,
+			read_timeout: float | None = None,
+		) -> Any:
+			assert path == "/addons/webkiosk/ticket"
+			assert headers == {"Content-Type": "application/json"}
+			assert connect_timeout == 3
+			assert read_timeout == 10
+			return type(
+				"Response",
+				(),
+				{
+					"content": self.response_content,
+					"status_code": 200,
+					"headers": {},
+				},
+			)()
+
+	connection = type(
+		"Connection",
+		(),
+		{
+			"service_client": type(
+				"TemporaryServiceClient",
+				(),
+				{"base_url": "https://127.0.0.1:4441"},
+			)(),
+			"main_service_client": FakeServiceClient(),
+		},
+	)()
+	with patch(
+		"opsiclientd.webserver.application.kiosk.PermanentServiceConnection",
+		return_value=connection,
+	):
+		assert get_webkiosk_launch_url(Opsiclientd()) == ("https://opsi.example.test:4447/addons/webkiosk/app/#ticket=single-use%20%2F%2B")
+
+
+@pytest.mark.parametrize("response_content", (b"not-json", b"[]", b"{}", b'{"ticket": ""}', b'{"ticket": 42}'))
+def test_get_web_kiosk_launch_url_rejects_invalid_ticket(response_content: bytes) -> None:
+	class FakeServiceClient:
+		base_url = "https://opsi.example.test:4447"
+
+		def post(
+			self,
+			path: str,
+			*,
+			headers: dict[str, str],
+			connect_timeout: float | None = None,
+			read_timeout: float | None = None,
+		) -> Any:
+			assert connect_timeout == 3
+			assert read_timeout == 10
+			return type(
+				"Response",
+				(),
+				{
+					"content": response_content,
+					"status_code": 200,
+					"headers": {},
+				},
+			)()
+
+	connection = type("Connection", (), {"main_service_client": FakeServiceClient()})()
+	with (
+		patch("opsiclientd.webserver.application.kiosk.PermanentServiceConnection", return_value=connection),
+		pytest.raises(RuntimeError, match="Invalid Web Kiosk ticket response"),
+	):
+		get_webkiosk_launch_url(Opsiclientd())
+
+
+def test_get_web_kiosk_launch_url_requires_https() -> None:
+	class FakeServiceClient:
+		base_url = "http://opsi.example.test:4447"
+
+	connection = type("Connection", (), {"main_service_client": FakeServiceClient()})()
+	with (
+		patch("opsiclientd.webserver.application.kiosk.PermanentServiceConnection", return_value=connection),
+		pytest.raises(RuntimeError, match="must use HTTPS"),
+	):
+		get_webkiosk_launch_url(Opsiclientd())
+
+
+@pytest.mark.parametrize("path", ("/webkiosk", "/webkiosk/launch"))
+def test_local_kiosk_paths_require_loopback_and_local_host(path: str, test_client: OpsiclientdTestClient) -> None:  # noqa: F811
+	assert is_local_kiosk_path(path)
+	with test_client as client:
+		test_client.set_client_address("127.0.0.1", 1234)
+		response = client.get(path, headers={"Host": "attacker.example"})
+		assert response.status_code == 403
+
+		test_client.set_client_address("1.2.3.4", 1234)
+		assert not unauthenticated_access_allowed({"client": ("1.2.3.4", 1234), "path": path})
+		response = client.get(path, headers={"Host": "localhost:4441"})
+		assert response.status_code == 401
+
+
 def test_headers(test_client: OpsiclientdTestClient, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
 	with test_client as client:
 		test_client.auth = opsiclientd_auth
@@ -321,8 +530,7 @@ def test_log_reader_start_position(tmp_path: Path) -> None:
 			assert lines == num_tail_records if log_lines > num_tail_records else log_lines
 
 
-def test_cache_service_interface(default_config: Config, tmp_path: Path) -> None:  # noqa
-	default_config.set("cache_service", "extension_config_dir", str(tmp_path))
+def test_cache_service_interface(default_config: Config) -> None:  # noqa
 	ocd = Opsiclientd()
 	with ocd.runCacheService(allow_fail=False):
 		backend = get_cache_service_interface(ocd)
@@ -335,8 +543,7 @@ def test_cache_service_interface(default_config: Config, tmp_path: Path) -> None
 		assert hasattr(backend, "config_getObjects")  # not explicitely added to interface
 
 
-def test_cache_service_jsonrpc(default_config: Config, tmp_path: Path, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
-	default_config.set("cache_service", "extension_config_dir", str(tmp_path))
+def test_cache_service_jsonrpc(default_config: Config, opsiclientd_auth: tuple[str, str]) -> None:  # noqa
 	ocd = Opsiclientd()
 	with ocd.runCacheService(allow_fail=False), get_test_client(ocd) as client:
 		with pytest.raises(HTTPStatusError, match="401 Unauthorized"):

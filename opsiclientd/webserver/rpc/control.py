@@ -20,7 +20,6 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -42,9 +41,7 @@ from opsi.opsi.service.model.type import to_bool, to_host_id, to_int, to_product
 from opsi.process import ProcessError, run_command, run_script
 from opsi.system.file.temp import TempDir
 from opsi.system.info import is_windows
-from opsi.system.session import get_display_sessions
-from opsi_legacy import System
-from opsi_legacy.Util.Log import truncateLogData
+from opsi.system.session import get_display_sessions, lock_session, logoff_session
 
 from opsiclientd import __version__
 from opsiclientd.Config import OPSI_SETUP_USER_NAME
@@ -54,6 +51,7 @@ from opsiclientd.Events.Utilities.Generators import getEventGenerator, getEventG
 from opsiclientd.Localization import _, get_translation_info
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, download_from_depot
 from opsiclientd.Timeline import Timeline
+from opsiclientd.utils import get_available_drive_letter, get_user_session_ids, truncate_log_data
 from opsiclientd.webserver.rpc.interface import Interface
 
 if is_windows():
@@ -283,7 +281,7 @@ class ControlInterface(PipeControlInterface):
 	def cacheService_getProductCacheState(self) -> dict[str, Any]:
 		return self.opsiclientd.getCacheService().getProductCacheState()
 
-	def cacheService_getConfigModifications(self) -> dict[str, Any]:
+	def cacheService_getConfigModifications(self) -> list[dict[str, Any]]:
 		return self.opsiclientd.getCacheService().getConfigModifications()
 
 	def cacheService_deleteCache(self) -> str:
@@ -358,7 +356,7 @@ class ControlInterface(PipeControlInterface):
 			raise
 
 		if maxSize > 0:
-			return truncateLogData(data, maxSize)
+			return truncate_log_data(data, maxSize)
 
 		return data
 
@@ -386,18 +384,18 @@ class ControlInterface(PipeControlInterface):
 		return proc.get_output_text()
 
 	def logoffSession(self, session_id: str | None = None, username: str | None = None) -> None:
-		System.logoffSession(session_id=session_id, username=username)
+		logoff_session(session_id=session_id, username=username)
 
 	def logoffCurrentUser(self) -> None:
 		logger.notice("rpc logoffCurrentUser: logging of current user now")
-		System.logoffCurrentUser()
+		logoff_session()
 
 	def lockSession(self, session_id: str | None = None, username: str | None = None) -> None:
-		System.lockSession(session_id=session_id, username=username)
+		lock_session(session_id=session_id, username=username)
 
 	def lockWorkstation(self) -> None:
 		logger.notice("rpc lockWorkstation: locking workstation now")
-		System.lockWorkstation()
+		lock_session()
 
 	def sendSAS(self) -> None:
 		logger.notice("rpc sendSAS: sending SAS")
@@ -595,8 +593,8 @@ class ControlInterface(PipeControlInterface):
 			raise
 
 	def loginOpsiSetupUser(self, admin: bool = True, recreate_user: bool = False) -> None:
-		for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
-			System.logoffSession(session_id)
+		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
+			logoff_session(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		self.opsiclientd.loginUser(socket.gethostname().upper(), user_info["name"], user_info["password"])
 
@@ -660,7 +658,7 @@ class ControlInterface(PipeControlInterface):
 		depot_drive = config.getDepotDrive()
 		if depot_path == depot_drive:
 			# Prefer depot drive if not in use
-			depot_path = depot_drive = System.get_available_drive_letter(start=depot_drive.rstrip(":")).rstrip(":") + ":"
+			depot_path = depot_drive = get_available_drive_letter(start=depot_drive.rstrip(":")) + ":"
 
 		if not os.path.isabs(script):
 			script = os.path.join(depot_path, os.sep, script)
@@ -838,8 +836,8 @@ class ControlInterface(PipeControlInterface):
 		import win32profile
 		import win32security
 
-		for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
-			System.logoffSession(session_id)
+		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
+			logoff_session(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		str_sid = win32security.ConvertSidToStringSid(user_info["user_sid"])
 
@@ -954,8 +952,8 @@ class ControlInterface(PipeControlInterface):
 							logger.warning("Timed out after %r seconds while waiting for process to complete", timeout)
 							break
 				finally:
-					for session_id in System.getUserSessionIds(OPSI_SETUP_USER_NAME):
-						System.logoffSession(session_id)
+					for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
+						logoff_session(session_id)
 					if script.exists():
 						script.unlink()
 					if remove_user:
@@ -1126,17 +1124,9 @@ def get_control_interface(opsiclientd: Opsiclientd) -> ControlInterface:
 	return ControlInterface(opsiclientd)
 
 
-@lru_cache
-def get_cache_service_interface(opsiclientd: Opsiclientd) -> ControlInterface:
+def get_cache_service_interface(opsiclientd: Opsiclientd) -> Interface:
 	cache_service = opsiclientd.getCacheService()
 	if not cache_service:
 		raise RuntimeError("Cache service not running")
 
-	backend = cache_service.getConfigBackend()
-	backend._interface = {}  # ty: ignore[missing-attribute]
-	backend._interface_list = []  # ty: ignore[missing-attribute]
-	backend._create_interface = MethodType(Interface._create_interface, backend)  # ty: ignore[missing-attribute]
-	backend.get_interface = MethodType(Interface.get_interface, backend)  # ty: ignore[missing-attribute]
-	backend.get_method_interface = MethodType(Interface.get_method_interface, backend)  # ty: ignore[missing-attribute]
-	backend._create_interface()  # ty: ignore[missing-attribute]
-	return backend  # ty: ignore[invalid-explicit-return]
+	return cache_service.getConfigBackend()

@@ -48,11 +48,10 @@ pyinstaller:
       - pywintypes
       - win32api
       - win32timezone
-      - opsi_legacy.Backend.Manager.Authentication.NT
+      - win32net
+      - win32security
     linux:
-      - opsi_legacy.Backend.Manager.Authentication.PAM
-    darwin:
-      - opsi_legacy.Backend.Manager.Authentication.PAM
+      - pam
   collect_submodules:
     - uvicorn
     - websockets
@@ -81,8 +80,6 @@ pyinstaller:
       dst: opsiclientd_data/locale/
     - src: opsiclientd_data/${PLATFORM_SYSTEM}/**
       dst: opsiclientd_data/
-    - src: opsiclientd_data/extend.d/*
-      dst: opsiclientd_data/extend.d/
   dirname: opsiclientd
   after_script:
     linux:

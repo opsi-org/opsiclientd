@@ -32,15 +32,16 @@ from opsi.opsi.service.model.type import to_int, to_string, to_string_list, to_s
 from opsi.process import Process, ProcessError, run_command, run_script
 from opsi.system.environment import chdir
 from opsi.system.network import mount_network_share, unmount_network_share
-from opsi_legacy import System
-from opsi_legacy.Util.Message import ChoiceSubject, MessageSubject, MessageSubjectProxy, ProgressSubjectProxy
+from opsi.system.session import lock_session, logoff_session
 
 from opsiclientd import __version__
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEvent
 from opsiclientd.Events.Utilities.Generators import reconfigureEventGenerators
 from opsiclientd.Exceptions import CanceledByUserError, ConfigurationError
+from opsiclientd.impersonation import NetworkImpersonation
 from opsiclientd.Localization import _
+from opsiclientd.Message import ChoiceSubject, MessageSubject, MessageSubjectProxy, ProgressSubjectProxy
 from opsiclientd.notification_server import NotificationServer
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient
 from opsiclientd.State import State
@@ -343,16 +344,6 @@ class EventProcessingThread(threading.Thread):
 			logger.error("Failed to start notifier application '%s': %s", command, err)
 		return None
 
-	def closeProcessWindows(self, processId: int) -> None:
-		try:
-			opsiclientd_rpc = config.get("opsiclientd_rpc", "command")
-			command = f'{opsiclientd_rpc} "exit(); System.closeProcessWindows(processId={processId})"'
-		except Exception as err:
-			raise RuntimeError(f"opsiclientd_rpc command not defined: {err}") from err
-
-		# TODO: collect exit codes to avoid Zombie Process
-		self.opsiclientd.runCommandInSession(command=command, session_id=self.getSessionId(), wait=False, hide_window=True)
-
 	def setActionProcessorInfo(self) -> None:
 		action_processor_filename = config.get("action_processor", "filename")
 		action_processor_local_dir = config.get("action_processor", "local_dir")
@@ -440,9 +431,9 @@ class EventProcessingThread(threading.Thread):
 				logger.info("Not an IP address '%s', using %s for depot mount: %s", depot_url_parsed.hostname, depot_server_url, error)
 		if RUNNING_ON_WINDOWS and depot_url_parsed.scheme in ("smb", "cifs"):
 			logger.info("Impersonating network account '%s'", mount_username)
-			self._depotShareImpersonation = System.Impersonate(username=mount_username, password=mount_password)
+			self._depotShareImpersonation = NetworkImpersonation(username=mount_username, password=mount_password)
 			try:
-				self._depotShareImpersonation.start(logonType="NEW_CREDENTIALS")
+				self._depotShareImpersonation.start()
 			except Exception:
 				self._depotShareImpersonation = None
 				raise
@@ -1972,10 +1963,10 @@ class EventProcessingThread(threading.Thread):
 					self.setStatusMessage(_("Processing event %s") % self.event.eventConfig.getName())
 
 					if self.event.eventConfig.logoffCurrentUser:
-						System.logoffCurrentUser()
+						logoff_session()
 						time.sleep(15)
 					elif self.event.eventConfig.lockWorkstation:
-						System.lockWorkstation()
+						lock_session()
 						time.sleep(15)
 
 					if self.should_cancel():

@@ -12,19 +12,18 @@ from __future__ import annotations
 import json
 import os
 import platform
+import socket
 import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 from urllib.parse import urlparse
 
-import netifaces
+from opsi.file.ini import INIFile
 from opsi.logging import LOG_NOTICE, get_logger, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
 from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
-from opsi.system.network import get_fqdn
-from opsi_legacy import System
-from opsi_legacy.Util.File import IniFile
+from opsi.system.network import get_fqdn, get_network_info
 
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
 
@@ -71,6 +70,32 @@ kGOsCMSImzajpmtonx3ccPgSOyEWyoEaGij6u80QtFkj9g==
 OPSI_SETUP_USER_NAME = "opsisetupuser"
 
 logger = get_logger()
+
+
+@dataclass
+class DefaultNetworkConfig:
+	interface_name: str
+	ip_address: str
+	netmask: str
+	default_gateway: str
+
+
+def get_default_network_config() -> DefaultNetworkConfig:
+	"""
+	IPv4 configuration of the network interface with the default gateway.
+	"""
+	network_info = get_network_info(include_link_local=False)
+	route = next((route for route in network_info.routes if route.is_default and route.family == socket.AF_INET), None)
+	if not route:
+		raise RuntimeError("No default gateway found")
+	interface = next(
+		(iface for iface in network_info.interfaces if iface.family == socket.AF_INET and iface.name == route.interface_name), None
+	)
+	if not interface or not interface.netmask:
+		raise RuntimeError(f"No IPv4 address found for interface '{route.interface_name}'")
+	return DefaultNetworkConfig(
+		interface_name=interface.name, ip_address=str(interface.address), netmask=str(interface.netmask), default_gateway=str(route.gateway)
+	)
 
 
 @dataclass
@@ -226,7 +251,6 @@ class Config:
 				"product_cache_max_size": 100_000_000_000,
 				"min_free_disk_space": 5_000_000_000,
 				"pause_on_metered": False,
-				"extension_config_dir": "",
 				"include_product_group_ids": [],
 				"exclude_product_group_ids": [],
 				"sync_products_with_actions_only": True,
@@ -359,10 +383,10 @@ class Config:
 			if key in defaultToApply:
 				self._config[key].update(defaultToApply[key])
 
-		self._config["cache_service"]["extension_config_dir"] = os.path.join(baseDir, "opsiclientd", "extend.d")
-
 		if sys.platform == "win32":
-			systemDrive = System.getSystemDrive()
+			from opsiclientd.utils import get_program_files_dir
+
+			systemDrive = os.getenv("SystemDrive", "c:")
 			logger.debug("Running on windows: adapting paths to use system drive (%s)", systemDrive)
 			systemDrive += "\\"
 			self._config["cache_service"]["storage_dir"] = os.path.join(systemDrive, "opsi.org", "cache")
@@ -372,7 +396,7 @@ class Config:
 			self._config["global"]["state_file"] = os.path.join(systemDrive, "opsi.org", "opsiclientd", "state.json")
 			self._config["global"]["server_cert_dir"] = os.path.join(systemDrive, "opsi.org", "tls")
 			self._config["global"]["timeline_db"] = os.path.join(systemDrive, "opsi.org", "opsiclientd", "timeline.sqlite")
-			self._config["system"]["program_files_dir"] = System.getProgramFilesDir()
+			self._config["system"]["program_files_dir"] = get_program_files_dir()
 		else:
 			sslCertDir = os.path.join("/etc", "opsi-client-agent")
 
@@ -571,21 +595,22 @@ class Config:
 		try:
 			self._config_file_mtime = os.path.getmtime(self.get("global", "config_file"))
 			# Read Config-File
-			config = IniFile(filename=self.get("global", "config_file"), raw=True).parse()
+			ini_file = INIFile(self.get("global", "config_file"))
+			ini_sections = ini_file.list_sections()
 
 			# Read log settings early
-			if config.has_section("global") and config.has_option("global", "log_level"):
-				self.set("global", "log_level", config.get("global", "log_level"))
+			for section in ini_sections:
+				if section.lower() == "global" and ini_file.has_option(section, "log_level"):
+					self.set("global", "log_level", ini_file.get_option(section, "log_level"))
 
-			for section in config.sections():
+			for section in ini_sections:
 				logger.debug("Processing section '%s' in config file: '%s'", section, self.get("global", "config_file"))
 
-				for option, value in config.items(section):
-					if section == "global" and option == "log_dir":
+				for option in ini_file.list_options(section):
+					if section.lower() == "global" and option.lower() == "log_dir":
 						continue  # Ingoring configured log_dir
 
-					option = option.lower()
-					self.set(section.lower(), option, value)
+					self.set(section.lower(), option.lower(), ini_file.get_option(section, option))
 		except Exception as err:
 			# An error occured while trying to read the config file
 			logger.error("Failed to read config file '%s': %s", self.get("global", "config_file"), err)
@@ -610,19 +635,19 @@ class Config:
 				return
 
 		try:
-			configFile = IniFile(filename=self.get("global", "config_file"), raw=True)
-			configFile.setKeepOrdering(True)
-			(config, comments) = configFile.parse(returnComments=True)
-			changed = False
+			ini_file = INIFile(self.get("global", "config_file"))
+			file_sections = {section.lower(): section for section in ini_file.list_sections()}
+			# Changes are collected first, the file is only written if something changed
+			set_options: list[tuple[str, str, str]] = []
+			remove_options: list[tuple[str, str]] = []
 			for section, values in self._config.items():
 				if not isinstance(values, dict):
 					continue
 				if section == "system":
 					continue
-				if not config.has_section(section):
+				file_section = file_sections.get(section, section)
+				if file_section not in ini_file.list_sections():
 					logger.debug("Config changed - new section: %s", section)
-					config.add_section(section)
-					changed = True
 
 				for option, value in values.items():
 					if (section == "global") and (option == "config_file"):
@@ -638,26 +663,31 @@ class Config:
 					if value.lower() in ("true", "false"):
 						value = value.lower()
 
-					if not config.has_option(section, option):
+					if not ini_file.has_option(file_section, option):
 						logger.debug("Config changed - new option: %s.%s = %s", section, option, value)
-						config.set(section, option, value)
-						changed = True
-					elif config.get(section, option) != value:
+						set_options.append((file_section, option, value))
+					elif ini_file.get_option(file_section, option) != value:
 						logger.debug(
-							"Config changed - changed value: %s.%s = %s => %s", section, option, config.get(section, option), value
+							"Config changed - changed value: %s.%s = %s => %s",
+							section,
+							option,
+							ini_file.get_option(file_section, option),
+							value,
 						)
-						config.set(section, option, value)
-						changed = True
+						set_options.append((file_section, option, value))
 
-				for option in config.options(section):
+				for option in ini_file.list_options(file_section):
 					if option not in values:
 						logger.info("Removing obsolete config option: %s.%s", section, option)
-						config.remove_option(section, option)
-						changed = True
+						remove_options.append((file_section, option))
 
-			if changed:
-				# Write back config file if changed
-				configFile.generate(config, comments=comments)
+			if set_options or remove_options:
+				# The file is written when leaving the context
+				with ini_file:
+					for file_section, option, value in set_options:
+						ini_file.set_option(file_section, option, value)
+					for file_section, option in remove_options:
+						ini_file.remove_option(file_section, option)
 				logger.notice("Config file '%s' written", self.get("global", "config_file"))
 				self._config_file_mtime = os.path.getmtime(self.get("global", "config_file"))
 			else:
@@ -793,19 +823,16 @@ class Config:
 						"defaultGateway": None,
 					}
 					try:
-						gateways = netifaces.gateways()
-						inet_gw = gateways["default"][netifaces.AF_INET]
-						clientConfig["defaultGateway"] = inet_gw[0]
-						iface_name = inet_gw[1]
-						addr = netifaces.ifaddresses(iface_name)[netifaces.AF_INET][0]
-						clientConfig["netmask"] = addr["netmask"]
-						clientConfig["ipAddress"] = addr["addr"]
+						network_config = get_default_network_config()
+						clientConfig["defaultGateway"] = network_config.default_gateway
+						clientConfig["netmask"] = network_config.netmask
+						clientConfig["ipAddress"] = network_config.ip_address
 						logger.info(
 							"Using the following network config for depot selection algorithm: iface=%s addr=%s/%s gw=%s",
-							iface_name,
-							addr["addr"],
-							addr["netmask"],
-							gateways["default"],
+							network_config.interface_name,
+							network_config.ip_address,
+							network_config.netmask,
+							network_config.default_gateway,
 						)
 					except Exception as gwe:
 						raise RuntimeError(f"Failed to get network interface with default gateway: {gwe}") from gwe

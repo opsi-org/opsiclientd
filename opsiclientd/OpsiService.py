@@ -489,7 +489,7 @@ class PermanentServiceConnection(threading.Thread, ServiceConnectionListener, Me
 			await process_process_message(message=message, send_message=self._service_client.messagebus.async_send_message)
 
 
-def _is_retryable_network_error(err: Exception) -> bool:
+def _is_retryable_network_error(err: BaseException) -> bool:
 	if isinstance(err, OpsiServiceVerificationError):
 		return False
 	return isinstance(

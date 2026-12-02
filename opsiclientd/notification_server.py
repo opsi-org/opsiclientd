@@ -13,7 +13,8 @@ from threading import Event, Lock, Thread
 from typing import Any
 
 from opsi.logging import get_logger, log_context
-from opsi_legacy.Util.Message import ChoiceSubject, Subject, SubjectsObserver
+
+from opsiclientd.Message import ChoiceSubject, MessageSubject, SubjectsObserver
 
 logger = get_logger()
 
@@ -47,7 +48,7 @@ class NotificationServerClientConnection(Protocol):
 	__repr__ = __str__
 
 	@property
-	def subjects(self) -> list[Subject]:
+	def subjects(self) -> list[MessageSubject]:
 		return self._notification_server._subjects
 
 	def connection_made(self, transport: BaseTransport) -> None:
@@ -130,7 +131,7 @@ class NotificationServerClientConnection(Protocol):
 
 
 class NotificationServer(SubjectsObserver, Thread):
-	def __init__(self, address: list[str] | str, start_port: int, subjects: list[Subject], notifier_id: str | None = None) -> None:
+	def __init__(self, address: list[str] | str, start_port: int, subjects: list[MessageSubject], notifier_id: str | None = None) -> None:
 		Thread.__init__(self, daemon=True)
 		SubjectsObserver.__init__(self)
 		self._address = address
@@ -174,28 +175,28 @@ class NotificationServer(SubjectsObserver, Thread):
 		if client in self._clients:
 			self._clients.remove(client)
 
-	def messageChanged(self, subject: Subject, message: str) -> None:
+	def messageChanged(self, subject: MessageSubject, message: str) -> None:
 		if subject not in self.getSubjects():
 			logger.info("Unknown subject %s passed to messageChanged, automatically adding subject", subject)
 			self.addSubject(subject)
 		logger.debug("messageChanged: subject id '%s', message '%s'", subject.getId(), message)
 		self.notify(name="messageChanged", params=[subject.serializable(), message])
 
-	def selectedIndexesChanged(self, subject: Subject, selectedIndexes: list[int]) -> None:
+	def selectedIndexesChanged(self, subject: MessageSubject, selectedIndexes: list[int]) -> None:
 		if subject not in self.getSubjects():
 			logger.info("Unknown subject %s passed to selectedIndexesChanged, automatically adding subject", subject)
 			self.addSubject(subject)
 		logger.debug("selectedIndexesChanged: subject id '%s', selectedIndexes %s", subject.getId(), selectedIndexes)
 		self.notify(name="selectedIndexesChanged", params=[subject.serializable(), selectedIndexes])
 
-	def choicesChanged(self, subject: Subject, choices: list[str]) -> None:
+	def choicesChanged(self, subject: MessageSubject, choices: list[str]) -> None:
 		if subject not in self.getSubjects():
 			logger.info("Unknown subject %s passed to choicesChanged, automatically adding subject", subject)
 			self.addSubject(subject)
 		logger.debug("choicesChanged: subject id '%s', choices %s", subject.getId(), choices)
 		self.notify(name="choicesChanged", params=[subject.serializable(), choices])
 
-	def progressChanged(self, subject: Subject, state: int, percent: float, timeSpend: float, timeLeft: float, speed: float) -> None:
+	def progressChanged(self, subject: MessageSubject, state: int, percent: float, timeSpend: float, timeLeft: float, speed: float) -> None:
 		if subject not in self.getSubjects():
 			logger.info("Unknown subject %s passed to progressChanged, automatically adding subject", subject)
 			self.addSubject(subject)
@@ -210,14 +211,14 @@ class NotificationServer(SubjectsObserver, Thread):
 		)
 		self.notify(name="progressChanged", params=[subject.serializable(), state, percent, timeSpend, timeLeft, speed])
 
-	def endChanged(self, subject: Subject, end: int) -> None:
+	def endChanged(self, subject: MessageSubject, end: int) -> None:
 		if subject not in self.getSubjects():
 			logger.info("Unknown subject %s passed to endChanged, automatically adding subject", subject)
 			self.addSubject(subject)
 		logger.debug("endChanged: subject id '%s', end %s", subject.getId(), end)
 		self.notify(name="endChanged", params=[subject.serializable(), end])
 
-	def subjectsChanged(self, subjects: list[Subject], clients: list[NotificationServerClientConnection] | None = None) -> None:
+	def subjectsChanged(self, subjects: list[MessageSubject], clients: list[NotificationServerClientConnection] | None = None) -> None:
 		logger.debug("subjectsChanged: subjects %s", subjects)
 		param = [subject.serializable() for subject in subjects]
 		self.notify(name="subjectsChanged", params=[param], clients=clients)

@@ -696,3 +696,52 @@ def test_pause_resume_product_caching_on_metered_net_connection() -> None:
 		cache_service._on_network_status_change(connected=False, metered=False)
 		pause_mock.assert_called_once()
 		resume_mock.assert_not_called()
+
+
+def test_cache_products_skips_products_missing_on_depot(tmp_path: Path) -> None:
+	client_id = "client1.opsi.test"
+	depot_id = "depot1.opsi.test"
+	missing_product_ids = ["missing1", "missing2", "missing3"]
+
+	config = OpsiclientdConfig()
+	config.set("global", "host_id", client_id)
+	config.set("depot_server", "master_depot_id", depot_id)
+	config.set("global", "state_file", str(tmp_path / "state.json"))
+	State().start()
+
+	def _updateConfig(self: ProductCacheService) -> None:
+		self._storage_dir = tmp_path / "storage"
+		self._temp_dir = self._storage_dir / "tmp"
+		self._product_cache_dir = self._storage_dir / "depot"
+		self._product_cache_target_size = 1_000_000
+		self._product_cache_max_size = 1_000_000
+		self._min_free_disk_space = 0
+
+	service_client = MagicMock()
+	service_client.productOnClient_getObjects.return_value = [
+		ProductOnClient(clientId=client_id, productType="LocalbootProduct", productId=product_id, actionRequest="setup")
+		for product_id in [*missing_product_ids, "prod1"]
+	]
+	service_client.productOnDepot_getObjects.return_value = [
+		ProductOnDepot(depotId=depot_id, productType="LocalbootProduct", productId=product_id, productVersion="1.0", packageVersion="1")
+		for product_id in ("prod1", "opsi-script")
+	]
+
+	with (
+		patch("opsiclientd.nonfree.CacheService.ProductCacheService._updateConfig", _updateConfig),
+		patch("opsiclientd.nonfree.CacheService.ProductCacheService.service_client", service_client),
+		patch("opsiclientd.nonfree.CacheService.ProductCacheService._cacheProduct") as cache_product_mock,
+	):
+		product_cache_service = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
+		product_cache_service._cacheProducts()
+
+	# The missing products are reported as failed, the other products are cached
+	assert [call.args[0] for call in cache_product_mock.call_args_list] == ["prod1", "opsi-script"]
+	assert product_cache_service.last_errors == []
+	failed_product_ids = [
+		poc.productId
+		for call in service_client.productOnClient_updateObjects.call_args_list
+		for poc in call.args[0]
+		if poc.actionResult == "failed"
+	]
+	assert failed_product_ids == missing_product_ids

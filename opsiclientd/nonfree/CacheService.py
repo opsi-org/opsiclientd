@@ -10,8 +10,8 @@ opsiclientd.nonfree.CacheService
 
 from __future__ import annotations
 
-import collections
 import os
+import re
 import shutil
 import threading
 import time
@@ -21,30 +21,29 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from opsi.crypt.secret import SecretAlphabet, generate_secret
+from opsi.exception import OpsiServiceError
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import PackageContentFileEntryType, parse_package_content_file
-from opsi.opsi.service.model.object import LocalbootProduct, Product, ProductOnClient
+from opsi.opsi.service.model.object import Product, ProductOnClient
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
-from opsi_legacy import System
-from opsi_legacy.Backend.Backend import Backend, ExtendedConfigDataBackend
-from opsi_legacy.Backend.BackendManager import BackendExtender
-from opsi_legacy.Backend.SQLite import SQLiteBackend, SQLiteObjectBackendModificationTracker
-from opsi_legacy.Util.Message import ProgressSubjectProxy
-from opsi_legacy.Util.Repository import Repository, RepositoryError, getRepository
-from packaging import version
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
 from opsiclientd.Events.Utilities.Generators import getEventGenerators
 from opsiclientd.Events.Windows.WinRT import WinRTNetworkStatusMonitor
+from opsiclientd.impersonation import NetworkImpersonation
+from opsiclientd.Message import ProgressSubjectProxy
+from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
+from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsiclientd.nonfree.CacheBackend import ClientCacheBackend, add_products_from_setup_after_install
+from opsiclientd.nonfree.depot_source import DepotSource, LocalDepotSource, WebDAVDepotSource, open_cifs_depot_source
 from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
-from opsiclientd.nonfree.RPCProductDependencyMixin import RPCProductDependencyMixin
-from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient
+from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, get_service_client
 from opsiclientd.State import State
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_WINDOWS
 from opsiclientd.Timeline import Timeline
@@ -202,12 +201,12 @@ class CacheService(threading.Thread):
 		assert self._configCacheService
 		return bool(not self._configCacheService.isWorking() and self._configCacheService.getState().get("config_cached", False))
 
-	def getConfigBackend(self) -> Backend:
+	def getConfigBackend(self) -> CacheServiceRPC:
 		self.initializeConfigCacheService()
 		assert self._configCacheService
 		return self._configCacheService.getConfigBackend()
 
-	def getConfigModifications(self) -> dict[str, Any]:
+	def getConfigModifications(self) -> list[dict[str, Any]]:
 		self.initializeConfigCacheService()
 		assert self._configCacheService
 		return self._configCacheService._backendTracker.getModifications()
@@ -387,118 +386,6 @@ class CacheService(threading.Thread):
 			yield
 
 
-class ConfigCacheServiceBackendExtension42(RPCProductDependencyMixin):
-	def accessControl_authenticated(self) -> bool:
-		return True
-
-
-class ConfigCacheServiceBackendExtension43(RPCProductDependencyMixin):
-	def accessControl_authenticated(self) -> bool:
-		return True
-
-	def productOnClient_getActionGroups(self, clientId: str) -> list[dict[str, Any]]:
-		"""
-		Get product action groups of action requests set for a client.
-		"""
-		product_on_clients = self.productOnClient_getObjects(clientId=clientId)  # ty: ignore[missing-attribute]
-
-		action_groups: list[dict] = []
-		for group in self.get_product_action_groups(product_on_clients).get(clientId, []):
-			group.product_on_clients = [  # ty: ignore[invalid-assignment]
-				poc.to_hash() for poc in group.product_on_clients if poc.actionRequest and poc.actionRequest != "none"
-			]
-			if group.product_on_clients:
-				group.dependencies = {  # ty: ignore[invalid-assignment]
-					product_id: [d.to_hash() for d in dep] for product_id, dep in group.dependencies.items()
-				}
-				action_groups.append(group)  # ty: ignore[invalid-argument-type]
-
-		return action_groups
-
-	def productOnClient_generateSequence(self, productOnClients: list[ProductOnClient]) -> list[ProductOnClient]:
-		"""
-		Takes a list of ProductOnClient objects.
-		Returns the same list of in the order in which the actions must be processed.
-		Please also check if `productOnClient_addDependencies` is more suitable.
-		"""
-		product_ids_by_client_id: dict[str, list[str]] = collections.defaultdict(list)
-		for poc in productOnClients:
-			product_ids_by_client_id[poc.clientId].append(poc.productId)
-
-		return [
-			poc
-			for group in self.get_product_action_groups(productOnClients).values()
-			for g in group
-			for poc in g.product_on_clients
-			if poc.productId in product_ids_by_client_id.get(poc.clientId, [])
-		]
-
-	def productOnClient_getObjectsWithSequence(
-		self,
-		attributes: list[str] | None = None,
-		**filter: Any,
-	) -> list[ProductOnClient]:
-		"""
-		Like productOnClient_getObjects, but return objects in order and with attribute actionSequence set.
-		Will not add dependent ProductOnClients!
-		If attributes are passed and `actionSequence` is not included in the list of attributes,
-		the method behaves like `productOnClient_getObjects` (which is faster).
-		"""
-		if attributes and "actionSequence" not in attributes:
-			return self.productOnClient_getObjects(attributes, **filter)  # ty: ignore[missing-attribute]
-
-		product_on_clients = self.productOnClient_getObjects(attributes, **filter)  # ty: ignore[missing-attribute]
-		action_requests = {(poc.clientId, poc.productId): poc.actionRequest for poc in product_on_clients}
-		product_on_clients = self.productOnClient_generateSequence(product_on_clients)
-		for poc in product_on_clients:
-			if action_request := action_requests.get((poc.clientId, poc.productId)):
-				poc.actionRequest = action_request
-				if not poc.actionRequest or poc.actionRequest == "none":
-					poc.actionSequence = -1
-		return product_on_clients
-
-	def getProductOrdering(self, depotId: str, sortAlgorithm: str | None = None) -> dict[str, list]:
-		if sortAlgorithm and sortAlgorithm != "algorithm1":
-			raise ValueError(f"Invalid sort algorithm {sortAlgorithm!r}")
-
-		products_by_id_and_version: dict[tuple[str, str, str], LocalbootProduct] = {}
-		for product in self.product_getObjects(type="LocalbootProduct"):  # ty: ignore[missing-attribute]
-			products_by_id_and_version[(product.id, product.productVersion, product.packageVersion)] = product
-
-		product_ids = []
-		product_on_clients = []
-		for product_on_depot in self.productOnDepot_getObjects(depotId=depotId, productType="LocalbootProduct"):  # ty: ignore[missing-attribute]
-			product = products_by_id_and_version.get(
-				(product_on_depot.productId, product_on_depot.productVersion, product_on_depot.packageVersion)
-			)
-			if not product:
-				continue
-
-			product_ids.append(product.id)
-
-			for action in ("setup", "always", "once", "custom", "uninstall"):
-				if getattr(product, f"{action}Script"):
-					product_on_clients.append(
-						ProductOnClient(
-							productId=product_on_depot.productId,
-							productType=product_on_depot.productType,
-							clientId=depotId,
-							installationStatus="not_installed",
-							actionRequest=action,
-						)
-					)
-					break
-
-		product_ids.sort()
-		sorted_ids = [
-			poc.productId
-			for actions in self.get_product_action_groups(product_on_clients).values()
-			for a in actions
-			for poc in a.product_on_clients
-		]
-		return {"not_sorted": product_ids, "sorted": sorted_ids}
-
-
 def init_from_service(service_client: ServiceClient) -> None:
 	try:
 		info = service_client.backend_getLicensingInfo(licenses=False, legacy_modules=False, dates=False)  # ty: ignore[missing-attribute]
@@ -528,7 +415,7 @@ class ConfigCacheService(threading.Thread):
 			threading.Thread.__init__(self, name="ConfigCacheService")
 			self.opsiclientd = opsiclientd
 
-			self._configBackend: Backend | None = None
+			self._configBackend: CacheServiceRPC | None = None
 			self._configCacheDir = os.path.join(config.get("cache_service", "storage_dir"), "config")
 			self._opsiPasswdFile = os.path.join(self._configCacheDir, "cached_passwd")
 			self._auditHardwareConfigFile = os.path.join(self._configCacheDir, "cached_opsihwaudit.json")
@@ -594,30 +481,14 @@ class ConfigCacheService(threading.Thread):
 			**backendArgs,
 		)
 
-		self._createConfigBackend()
+		self._configBackend = CacheServiceRPC(self._cacheBackend)
 
 		self._backendTracker = SQLiteObjectBackendModificationTracker(
 			database=os.path.join(self._configCacheDir, "tracker.sqlite"), lastModificationOnly=True
 		)
 		self._cacheBackend.addBackendChangeListener(self._backendTracker)
 
-	def _createConfigBackend(self) -> None:
-		extension_class: type[ConfigCacheServiceBackendExtension43 | ConfigCacheServiceBackendExtension42] = (
-			ConfigCacheServiceBackendExtension43
-		)
-		server_version = version.parse(self._state.get("server_version", "4.3.0.0"))
-		if server_version < version.parse("4.3"):
-			extension_class = ConfigCacheServiceBackendExtension42
-		logger.notice("Using extension class %r for server version %s", extension_class, server_version)
-
-		self._configBackend = BackendExtender(
-			backend=ExtendedConfigDataBackend(configDataBackend=self._cacheBackend),
-			extensionClass=extension_class,
-			extensionConfigDir=config.get("cache_service", "extension_config_dir"),
-			extensionReplaceMethods=False,
-		)
-
-	def getConfigBackend(self) -> Backend:
+	def getConfigBackend(self) -> CacheServiceRPC:
 		assert self._configBackend
 		return self._configBackend
 
@@ -840,7 +711,6 @@ class ConfigCacheService(threading.Thread):
 					with sync_completed_lock:
 						self._state["config_cached"] = True
 						state.set("config_cache_service", self._state)
-						self._createConfigBackend()
 						timeline.setEventEnd(eventId)
 						# IDEA: only fire sync_completed if pending action requests?
 						for eventGenerator in getEventGenerators(generatorClass=SyncCompletedEventGenerator):
@@ -917,7 +787,7 @@ class ProductCacheService(threading.Thread):
 		self._cache_dir_lock = threading.RLock()
 		self.last_errors: list[Exception] = []
 
-		self._impersonation: System.Impersonate | None = None
+		self._impersonation: NetworkImpersonation | None = None
 		self._cache_products_requested = False
 		self._fire_sync_completed_event = True
 		self._waiting_for_transfer_slot = True
@@ -928,7 +798,7 @@ class ProductCacheService(threading.Thread):
 		self._product_progress_observer: ProgressSubjectProxy | None = None
 		self._overall_progress_observer: ProgressSubjectProxy | None = None
 
-		self._repository: Repository | None = None
+		self._depot_source: DepotSource | None = None
 
 		self._continue_event = threading.Event()
 		self._continue_event.set()
@@ -1416,13 +1286,13 @@ class ProductCacheService(threading.Thread):
 					else:
 						logger.error("Did not find release-specific mshotfix package")
 
-				if errorProductIds:
-					for index in range(len(productIds) - 1):
-						if productIds[index] in errorProductIds:
-							logger.error("ProductId: '%s' will not be cached", productIds[index])
-							del productIds[index]
+				for errorProductId in errorProductIds:
+					logger.error("ProductId: '%s' will not be cached", errorProductId)
+				productIds = [productId for productId in productIds if productId not in errorProductIds]
 
-				if len(productIds) == 1 and productIds[0] == config.action_processor_name:
+				if not productIds:
+					logger.notice("No products left to cache.")
+				elif len(productIds) == 1 and productIds[0] == config.action_processor_name:
 					logger.notice("Only the action processor product has an action set, nothing to cache.")
 				else:
 					p_list = ", ".join(productIds)
@@ -1433,7 +1303,7 @@ class ProductCacheService(threading.Thread):
 
 					self.last_errors = []
 					retry_config = RetryConfig(
-						on=(RepositoryError, ConnectionError, IOError, FileNotFoundError),
+						on=(OpsiServiceError, OSError),
 						attempts=3,
 						timeout=36000,
 						wait_initial=10,
@@ -1487,9 +1357,9 @@ class ProductCacheService(threading.Thread):
 			timeline.setEventEnd(eventId)
 
 		self._working = False
-		if self._repository:
-			self._repository.disconnect()
-			self._repository = None
+		if self._depot_source:
+			self._depot_source.close()
+			self._depot_source = None
 
 	def _setProductCacheState(self, productId: str, key: str, value: Any, updateProductOnClient: bool = True) -> None:
 		if "products" not in self._state:
@@ -1526,26 +1396,28 @@ class ProductCacheService(threading.Thread):
 				]
 			)
 
-	def _getRepository(self, productId: str) -> Repository:
+	def _get_depot_source(self, productId: str) -> DepotSource:
 		config.selectDepotserver(configService=self.service_client, mode="sync", event=None, productIds=[productId])
-		if not config.get("depot_server", "url"):
+		depot_url = config.get("depot_server", "url")
+		if not depot_url:
 			raise RuntimeError("Cannot cache product files: depot_server.url undefined")
 
-		url = urlparse(config.get("depot_server", "url"))
+		url = urlparse(depot_url)
+		if url.scheme == "file":
+			path = url.path
+			if RUNNING_ON_WINDOWS and url.netloc and url.netloc.lower() != "localhost":
+				if re.match(r"^[a-zA-Z]:", url.netloc):
+					# Non-standard url like file://C:\path, urlparse puts the path into netloc
+					path = f"{url.netloc}{url.path}"
+				else:
+					# UNC path: file://server/share/dir
+					path = f"//{url.netloc}{url.path}"
+			return LocalDepotSource(url2pathname(unquote(path)))
 		if str(url.scheme).startswith("webdav"):
-			depotServerUsername = config.get("global", "host_id")
-			depotServerPassword = config.get("global", "opsi_host_key")
-
-			kwargs: dict[str, Any] = {"username": depotServerUsername, "password": depotServerPassword}
-			if str(url.scheme).startswith("webdavs"):
-				kwargs["verify_server_cert"] = (
-					config.get("global", "verify_server_cert") or config.get("global", "verify_server_cert_by_ca")
-				) and os.path.exists(config.ca_cert_file)
-				kwargs["ca_cert_file"] = config.ca_cert_file if kwargs["verify_server_cert"] else None
-				kwargs["proxy_url"] = config.get("global", "proxy_url")
-				kwargs["ip_version"] = config.get("global", "ip_version")
-
-			return getRepository(config.get("depot_server", "url"), **kwargs)
+			scheme = "https" if url.scheme.endswith("s") else "http"
+			hostname = f"[{url.hostname}]" if ":" in (url.hostname or "") else url.hostname
+			port = url.port or (443 if scheme == "https" else 80)
+			return WebDAVDepotSource(get_service_client(f"{scheme}://{hostname}:{port}"), url.path)
 
 		if self._impersonation:
 			try:
@@ -1556,23 +1428,19 @@ class ProductCacheService(threading.Thread):
 		(depotServerUsername, depotServerPassword) = config.getDepotserverCredentials(configService=self.service_client)
 		mount = True
 		if RUNNING_ON_WINDOWS:
-			self._impersonation = System.Impersonate(username=depotServerUsername, password=depotServerPassword)
-			self._impersonation.start(logonType="NEW_CREDENTIALS")
+			self._impersonation = NetworkImpersonation(username=depotServerUsername, password=depotServerPassword)
+			self._impersonation.start()
 			mount = False
 		mount_point = None
 		if RUNNING_ON_DARWIN:
-			mount_point = str(
+			mount_point = (
 				Path(config.get("depot_server", "drive")).parent
 				/ f".cifs-mount.{generate_secret(5, alphabet=SecretAlphabet.ASCII_LETTERS)}"
 			)
-		self._repository = getRepository(
-			config.get("depot_server", "url"),
-			username=depotServerUsername,
-			password=depotServerPassword,
-			mount=mount,
-			mountPoint=mount_point,
+		self._depot_source = open_cifs_depot_source(
+			depot_url, username=depotServerUsername, password=depotServerPassword, mount=mount, mount_point=mount_point
 		)
-		return self._repository
+		return self._depot_source
 
 	def _rename_product_cache_dir(self, product_id: str, new_product_id: str) -> None:
 		if product_id == new_product_id:
@@ -1612,10 +1480,10 @@ class ProductCacheService(threading.Thread):
 		self._setProductCacheState(productId, "failure", None, updateProductOnClient=False)
 
 		event_id = None
-		repository = None
+		depot_source = None
 		exception = None
 		try:
-			repository = self._getRepository(productId)
+			depot_source = self._get_depot_source(productId)
 			masterDepotId = config.get("depot_server", "master_depot_id")
 			if not masterDepotId:
 				raise ValueError("Cannot cache product files: depot_server.master_depot_id undefined")
@@ -1665,7 +1533,7 @@ class ProductCacheService(threading.Thread):
 
 			package_content_file = f"{productId}/{productId}.files"
 			local_package_content_file = os.path.join(self._product_cache_dir, productId, f"{productId}.files")
-			repository.download(source=package_content_file, destination=local_package_content_file)
+			depot_source.download(package_content_file, local_package_content_file)
 			product_size = 0
 			file_count = 0
 			for entry in parse_package_content_file(Path(local_package_content_file)):
@@ -1739,7 +1607,7 @@ class ProductCacheService(threading.Thread):
 			)
 
 			productSynchronizer = DepotToLocalDirectorySynchronizer(
-				sourceDepot=repository,
+				sourceDepot=depot_source,
 				destinationDirectory=str(self._product_cache_dir),
 				productIds=[productId],
 				maxBandwidth=self._max_bandwidth,
@@ -1772,12 +1640,12 @@ class ProductCacheService(threading.Thread):
 		if event_id:
 			timeline.setEventEnd(event_id)
 
-		if repository:
+		if depot_source:
 			try:
-				repository.disconnect()
-				logger.info("Disconnected from repository")
+				depot_source.close()
+				logger.info("Closed depot source")
 			except Exception as err:
-				logger.warning("Failed to disconnect from repository: %s", err)
+				logger.warning("Failed to close depot source: %s", err)
 
 		if self._impersonation:
 			try:

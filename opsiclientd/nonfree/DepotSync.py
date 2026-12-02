@@ -20,8 +20,9 @@ from opsi.logging import get_logger
 from opsi.opsi.package import PackageContentFileEntry, PackageContentFileEntryType, parse_package_content_file
 from opsi.opsi.service.model.type import to_string, to_string_list
 from opsi.system.environment import chdir
-from opsi_legacy.Util.Message import ProgressSubject
-from opsi_legacy.Util.Repository import Repository
+
+from opsiclientd.Message import ProgressSubject
+from opsiclientd.nonfree.depot_source import DepotSource
 
 logger = get_logger()
 
@@ -29,7 +30,7 @@ logger = get_logger()
 class DepotToLocalDirectorySynchronizer:
 	def __init__(
 		self,
-		sourceDepot: Repository,
+		sourceDepot: DepotSource,
 		destinationDirectory: str,
 		productIds: Sequence[str] | None = None,
 		maxBandwidth: int = 0,
@@ -37,14 +38,14 @@ class DepotToLocalDirectorySynchronizer:
 		continue_event: threading.Event | None = None,
 	) -> None:
 		productIds = productIds or []
-		self._sourceDepot: Any = sourceDepot
+		self._sourceDepot: DepotSource = sourceDepot
 		self._destinationDirectory: str = to_string(destinationDirectory)
 		self._productIds: list[str] = to_string_list(productIds)
 		self._productId: str | None = None
 		self._linkFiles: dict[str, str] = {}
 		self._fileInfo: dict[str, PackageContentFileEntry] | None = None
 		os.makedirs(self._destinationDirectory, exist_ok=True)
-		self._sourceDepot.setBandwidth(dynamicBandwidth=dynamicBandwidth, maxBandwidth=maxBandwidth)
+		self._sourceDepot.set_bandwidth(max_bandwidth=maxBandwidth, dynamic=dynamicBandwidth)
 		self._continue_event = continue_event
 
 	def _synchronizeDirectories(self, source: str, destination: str, progressSubject: ProgressSubject | None = None) -> None:
@@ -74,8 +75,8 @@ class DepotToLocalDirectorySynchronizer:
 				self._continue_event.wait()
 
 			source = to_string(source)
-			sourcePath = source + "/" + item["name"]
-			destinationPath = os.path.join(destination, item["name"])
+			sourcePath = source + "/" + item.name
+			destinationPath = os.path.join(destination, item.name)
 			relSource = sourcePath.split("/", 1)[1]
 			if self._productId is not None and relSource == self._productId + ".files":
 				continue
@@ -117,7 +118,7 @@ class DepotToLocalDirectorySynchronizer:
 							continue
 
 				if progressSubject:
-					progressSubject.setMessage("Downloading file '{}'".format(item["name"]))
+					progressSubject.setMessage(f"Downloading file '{item.name}'")
 
 				partialEndFile = f"{destinationPath}.opsi_sync_endpart"
 				partialStartFile = f"{destinationPath}.opsi_sync_startpart"
@@ -128,12 +129,12 @@ class DepotToLocalDirectorySynchronizer:
 						# First byte needed is byte number <localSize>
 						logger.info(
 							"Downloading file '%s' starting at byte number %d",
-							item["name"],
+							item.name,
 							localSize,
 						)
 						if os.path.exists(partialEndFile):
 							os.remove(partialEndFile)
-						self._sourceDepot.download(sourcePath, partialEndFile, startByteNumber=localSize, pauseEvent=self._continue_event)
+						self._sourceDepot.download(sourcePath, partialEndFile, start_byte=localSize, continue_event=self._continue_event)
 
 						with open(destinationPath, "ab") as f1, open(partialEndFile, "rb") as f2:
 							shutil.copyfileobj(f2, f1)
@@ -146,14 +147,14 @@ class DepotToLocalDirectorySynchronizer:
 							# Last byte needed is byte number <localSize> - 1
 							logger.info(
 								"Downloading file '%s' ending at byte number %d",
-								item["name"],
+								item.name,
 								localSize - 1,
 							)
 							self._sourceDepot.download(
 								sourcePath,
 								partialStartFile,
-								endByteNumber=localSize - 1,
-								pauseEvent=self._continue_event,
+								end_byte=localSize - 1,
+								continue_event=self._continue_event,
 							)
 
 							with open(partialStartFile, "ab") as f1, open(partialEndFile, "rb") as f2:
@@ -170,7 +171,7 @@ class DepotToLocalDirectorySynchronizer:
 					except Exception as err:
 						logger.warning(
 							"Error completing a partially downloaded file '%s': %s",
-							item["name"],
+							item.name,
 							err,
 							exc_info=True,
 						)
@@ -182,16 +183,17 @@ class DepotToLocalDirectorySynchronizer:
 				if not composed:
 					if os.path.exists(destinationPath):
 						os.remove(destinationPath)
-					logger.info("Downloading file '%s'", item["name"])
+					logger.info("Downloading file '%s'", item.name)
 					self._sourceDepot.download(
-						sourcePath, destinationPath, progressSubject=progressSubject, pauseEvent=self._continue_event
+						sourcePath,
+						destinationPath,
+						progress_callback=progressSubject.addToState if progressSubject else None,
+						continue_event=self._continue_event,
 					)
 
 				md5s = hash_file(Path(destinationPath), "md5")
 				if md5s != self._fileInfo[relSource].md5sum:
-					error = (
-						f"Failed to download '{item['name']}': MD5sum mismatch (local:{md5s} != remote:{self._fileInfo[relSource].md5sum})"
-					)
+					error = f"Failed to download '{item.name}': MD5sum mismatch (local:{md5s} != remote:{self._fileInfo[relSource].md5sum})"
 					logger.error(error)
 					raise RuntimeError(error)
 
@@ -199,7 +201,7 @@ class DepotToLocalDirectorySynchronizer:
 		if not self._productIds:
 			logger.info("Getting product dirs of depot '%s'", self._sourceDepot)
 			for item in self._sourceDepot.content():
-				self._productIds.append(item["name"])
+				self._productIds.append(item.name)
 
 		overallProgressSubject = ProgressSubject(
 			id="sync_products_overall",
@@ -241,7 +243,7 @@ class DepotToLocalDirectorySynchronizer:
 				logger.info("Downloading package content file")
 				package_content_file = product_destination_directory / f"{self._productId}.files"
 				self._sourceDepot.download(
-					f"{self._productId}/{self._productId}.files", str(package_content_file), pauseEvent=self._continue_event
+					f"{self._productId}/{self._productId}.files", package_content_file, continue_event=self._continue_event
 				)
 
 				self._fileInfo = {}

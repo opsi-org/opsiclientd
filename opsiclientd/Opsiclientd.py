@@ -28,19 +28,15 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-import opsi_legacy
-from opsi.process import Process, run_command, run_script
-
-sys.modules["OPSI"] = opsi_legacy
 import psutil
 from opsi import __version__ as python_opsi_version
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import OpsiPackage
 from opsi.opsi.service.model.type import to_bool, to_string, to_string_lower
+from opsi.process import Process, run_command, run_script
+from opsi.system import power
 from opsi.system.file.operation import get_link_target, link
 from opsi.system.session import LinuxDisplaySessionClass, WindowsDisplaySessionState, get_display_sessions
-from opsi_legacy import System
-from opsi_legacy.Util.Message import ChoiceSubject, MessageSubject
 
 from opsiclientd import Config, __version__, check_signature, config, notify_posix_terminals
 from opsiclientd.ControlPipe import ControlPipe, ControlPipeFactory
@@ -54,6 +50,7 @@ from opsiclientd.Events.Panic import PanicEvent
 from opsiclientd.Events.Utilities.Factories import EventGeneratorFactory
 from opsiclientd.Events.Utilities.Generators import createEventGenerators, getEventGenerators
 from opsiclientd.Localization import _, load_translation
+from opsiclientd.Message import ChoiceSubject, MessageSubject
 from opsiclientd.notification_server import NotificationServer
 from opsiclientd.OpsiService import PermanentServiceConnection
 from opsiclientd.setup import setup
@@ -970,7 +967,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			if sessionId is None:
 				raise RuntimeError("No active session found to get current active desktop name")
 
-		rpc = f'setCurrentActiveDesktopName("{sessionId}", System.getActiveDesktopName())'
+		rpc = f'setCurrentActiveDesktopName("{sessionId}", get_active_desktop_name())'
 		cmd = opsiclientd_rpc + ' "' + rpc.replace('"', '\\"') + '"'
 		try:
 			self.runCommandInSession(command=cmd, session_id=sessionId, session_desktop="winlogon", wait=True, timeout=60, hide_window=True)
@@ -999,7 +996,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			if sessionId is None:
 				raise RuntimeError("No active session found to switch desktop")
 
-		rpc = f"noop(System.switchDesktop('{desktop}'))"
+		rpc = f"noop(switch_desktop('{desktop}'))"
 		cmd = f'{opsiclientd_rpc} "{rpc}"'
 
 		try:
@@ -1023,7 +1020,7 @@ class Opsiclientd(EventListener, threading.Thread):
 				logger.debug(err)
 		self.clearRebootRequest()
 		notify_posix_terminals(f"Rebooting in {waitSeconds} seconds")
-		System.reboot(wait=waitSeconds)
+		power.reboot(wait=waitSeconds)
 
 	def shutdownMachine(self, waitSeconds: int = 3) -> None:
 		self._isShutdownTriggered = True
@@ -1034,7 +1031,7 @@ class Opsiclientd(EventListener, threading.Thread):
 				logger.debug(err)
 		self.clearShutdownRequest()
 		notify_posix_terminals(f"Shutdown in {waitSeconds} seconds")
-		System.shutdown(wait=waitSeconds)
+		power.shutdown(wait=waitSeconds)
 
 	def isRebootTriggered(self) -> bool:
 		return bool(self._isRebootTriggered)

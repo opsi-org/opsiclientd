@@ -48,3 +48,48 @@ def test_get_registry_value_native_view(
 def test_get_registry_value_invalid_view(mocked_winreg: SimpleNamespace) -> None:
 	with pytest.raises(ValueError, match="registry_view must be 32, 64 or None"):
 		utils.get_registry_value("sub-key", "name", registry_view=16)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize(
+	("data", "max_size", "expected"),
+	[
+		("line1\nline2\nline3", 100, "line1\nline2\nline3"),
+		("line1\nline2\nline3", 17, "line1\nline2\nline3"),
+		# Truncated at the next line start
+		("line1\nline2\nline3", 12, "line2\nline3"),
+		("line1\nline2\nline3", 5, "line3"),
+		# No line break in the remaining part
+		("abcdefghij", 4, "ghij"),
+		("", 4, ""),
+	],
+)
+def test_truncate_log_data(data: str, max_size: int, expected: str) -> None:
+	assert utils.truncate_log_data(data, max_size) == expected
+
+
+def test_get_user_session_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+	sessions = [
+		SimpleNamespace(id="1", user="Admin"),
+		SimpleNamespace(id="2", user="opsisetupadmin"),
+		SimpleNamespace(id="3", user=None),
+		SimpleNamespace(id="4", user="OpsiSetupAdmin"),
+	]
+	monkeypatch.setattr(utils, "get_display_sessions", lambda **kwargs: sessions)
+	assert utils.get_user_session_ids("opsisetupadmin") == [2, 4]
+	assert utils.get_user_session_ids("DOMAIN\\opsisetupadmin") == [2, 4]
+	assert utils.get_user_session_ids("") == []
+
+
+def test_get_available_drive_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(utils, "RUNNING_ON_WINDOWS", True)
+	monkeypatch.setattr(utils, "win32api", SimpleNamespace(GetLogicalDriveStrings=lambda: "C:\\\0D:\\\0F:\\\0"), raising=False)
+	assert utils.get_available_drive_letter() == "e"
+	assert utils.get_available_drive_letter(start="F") == "g"
+	with pytest.raises(RuntimeError):
+		utils.get_available_drive_letter(start="c", end="d")
+
+
+def test_get_available_drive_letter_not_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(utils, "RUNNING_ON_WINDOWS", False)
+	with pytest.raises(RuntimeError):
+		utils.get_available_drive_letter()

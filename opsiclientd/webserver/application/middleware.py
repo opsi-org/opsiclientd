@@ -19,15 +19,14 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from opsi.exception import BackendAuthenticationError, BackendPermissionDeniedError
 from opsi.logging import TRACE, get_logger, secret_filter
-from opsi.system.info import is_linux, is_windows
 from opsi.time import unix_timestamp
-from opsi_legacy.Backend.Manager.Authentication import AuthenticationModule
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
 
 from opsiclientd import __version__
 from opsiclientd.Config import Config
+from opsiclientd.webserver.application.authentication import AuthenticationModule, get_authentication_module
 
 SESSION_COOKIE_NAME = "opsiclientd-session"
 SESSION_COOKIE_ATTRIBUTES = ("SameSite=Strict", "Secure")
@@ -43,6 +42,7 @@ REDIRECTS = {
 	"/rpcinterface": "/interface/rpc/",
 	"/files/logs": "/download/logs",
 }
+LOCAL_KIOSK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 logger = get_logger()
 config = Config()
@@ -51,9 +51,13 @@ BasicAuth = namedtuple("BasicAuth", ["username", "password"])
 default_server_header = f"opsiclientd {__version__}"
 
 
+def is_local_kiosk_path(path: str) -> bool:
+	return path == "/webkiosk" or path.startswith("/webkiosk/")
+
+
 def unauthenticated_access_allowed(scope: Scope) -> bool:
 	return scope["client"][0] in ("127.0.0.1", "::1") and (
-		scope["path"].startswith(("/kiosk", "/static")) or scope["path"] in ("/", "/favicon.ico")
+		scope["path"].startswith(("/kiosk", "/static")) or is_local_kiosk_path(scope["path"]) or scope["path"] in ("/", "/favicon.ico")
 	)
 
 
@@ -135,15 +139,7 @@ class BaseMiddleware:
 		self._app = app
 		self._sessions: dict[str, Session] = {}
 		self._auth_failures: dict[str, list[int]] = {}
-		self._auth_module: AuthenticationModule | None = None
-		if is_linux():
-			import opsi_legacy.Backend.Manager.Authentication.PAM
-
-			self._auth_module = opsi_legacy.Backend.Manager.Authentication.PAM.PAMAuthentication()
-		elif is_windows():
-			import opsi_legacy.Backend.Manager.Authentication.NT
-
-			self._auth_module = opsi_legacy.Backend.Manager.Authentication.NT.NTAuthentication("S-1-5-32-544")
+		self._auth_module: AuthenticationModule | None = get_authentication_module()
 
 	@staticmethod
 	def get_client_address(scope: Scope) -> tuple[str, int]:
@@ -185,7 +181,7 @@ class BaseMiddleware:
 					raise BackendAuthenticationError(f"Authentication of host '{host_id}' failed")
 				session.username = host_id
 				session.authenticated = True
-				logger.info("Host %r authenticated from %r", session.username, session.client_addr)
+				logger.notice("Host %r authenticated from %r", session.username, session.client_addr)
 				return
 
 			if not self._auth_module:
@@ -197,7 +193,7 @@ class BaseMiddleware:
 
 			session.username = auth.username
 			session.authenticated = True
-			logger.info("User %r authenticated from %r", session.username, session.client_addr)
+			logger.notice("User %r authenticated from %r", session.username, session.client_addr)
 		except:
 			if unauthenticated_access_allowed(scope):
 				raise
@@ -210,6 +206,15 @@ class BaseMiddleware:
 	async def handle_request(self, scope: Scope, receive: Receive, send: Send) -> None:
 		scope["request_headers"] = request_headers = Headers(scope=scope)
 		scope["client"] = self.get_client_address(scope)
+		path = scope["path"]
+		if scope["client"][0] in ("127.0.0.1", "::1") and is_local_kiosk_path(path):
+			host = request_headers.get("host", "")
+			try:
+				host_name = urlparse(f"//{host}").hostname
+			except ValueError:
+				host_name = None
+			if host_name not in LOCAL_KIOSK_HOSTS:
+				raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Kiosk requests must use a loopback host")
 		if redir_path := REDIRECTS.get(scope["path"].rstrip("/")):
 			logger.debug("Redirecting %r to %r", scope["path"], redir_path)
 			return await RedirectResponse(url=redir_path, status_code=status.HTTP_301_MOVED_PERMANENTLY)(scope, receive, send)
