@@ -870,7 +870,7 @@ requires-dist = [
     { name = "pydantic-core", specifier = ">=2.46" },
     { name = "pyelftools", specifier = ">=0.31" },
     { name = "python-multipart", specifier = ">=0.0.9" },
-    { name = "python-opsi", specifier = ">=4.3.36.2,<4.4" },
+    { name = "python-opsi", specifier = ">=4.3.37.0,<4.4" },
     { name = "python-pam", marker = "sys_platform == 'linux'", specifier = ">=2.0" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
     { name = "starlette", specifier = ">=0.39" },
@@ -1191,7 +1191,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.36.2"
+version = "4.3.37.0"
 source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1227,9 +1227,9 @@ dependencies = [
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.36.2.tar.gz", hash = "sha256:8d5d6bb926803909e5c7787e317147032c3a865cdc08124d774d2ec024d609d7" }
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.0.tar.gz", hash = "sha256:b0be0b402f6a9042e8030ace978abb7d35bece0186d2b87a7e8033590e54c597" }
 wheels = [
-    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.36.2-py3-none-any.whl", hash = "sha256:d1c80249c2f1e28268f6a3105e08e6f6a48e32f772628b70d188c5b7de16b1d2" },
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.0-py3-none-any.whl", hash = "sha256:d39749f01400d8e21fac892bc8bb68b39e2341b255a45cd06d52d8b1b1eea6a3" },
 ]
 
 [[package]]
