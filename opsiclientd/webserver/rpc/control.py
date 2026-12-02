@@ -266,31 +266,38 @@ class ControlInterface(PipeControlInterface):
 	_run_as_opsi_setup_user_lock = threading.Lock()
 
 	def wait(self, seconds: int = 0) -> None:
+		logger.notice("rpc wait: waiting %s seconds", seconds)
 		for _sec in range(int(seconds)):
 			time.sleep(1)
 
 	def noop(self, arg: str) -> None:
-		pass
+		logger.notice("rpc noop: called")
 
 	def cacheService_syncConfig(self, waitForEnding: bool = False, force: bool = False) -> None:
+		logger.notice("rpc cacheService_syncConfig: syncing config (waitForEnding=%s, force=%s)", waitForEnding, force)
 		self.opsiclientd.getCacheService().syncConfig(waitForEnding, force)
 
 	def cacheService_getConfigCacheState(self) -> dict[str, Any]:
+		logger.notice("rpc cacheService_getConfigCacheState: getting config cache state")
 		return self.opsiclientd.getCacheService().getConfigCacheState()
 
 	def cacheService_getProductCacheState(self) -> dict[str, Any]:
+		logger.notice("rpc cacheService_getProductCacheState: getting product cache state")
 		return self.opsiclientd.getCacheService().getProductCacheState()
 
 	def cacheService_getConfigModifications(self) -> list[dict[str, Any]]:
+		logger.notice("rpc cacheService_getConfigModifications: getting config modifications")
 		return self.opsiclientd.getCacheService().getConfigModifications()
 
 	def cacheService_deleteCache(self) -> str:
+		logger.notice("rpc cacheService_deleteCache: deleting config and product cache")
 		cacheService = self.opsiclientd.getCacheService()
 		cacheService.setConfigCacheObsolete()
 		cacheService.clear_product_cache()
 		return "config and product cache deleted"
 
 	def timeline_getEvents(self) -> list[dict[str, Any]]:
+		logger.notice("rpc timeline_getEvents: getting timeline events")
 		timeline = Timeline()
 		return timeline.getEvents()
 
@@ -323,6 +330,7 @@ class ControlInterface(PipeControlInterface):
 		:param maxSize: Limit for the size of returned characters in bytes. \
 		Setting this to `0` disables limiting.
 		"""
+		logger.notice("rpc log_read: reading log of type '%s' (extension='%s', maxSize=%s)", logType, extension, maxSize)
 		LOG_DIR = os.path.dirname(self.opsiclientd.config.get("global", "log_file"))
 		LOG_TYPES = [  # possible logtypes
 			"opsiclientd",
@@ -365,7 +373,7 @@ class ControlInterface(PipeControlInterface):
 		if not command:
 			raise ValueError("No command given")
 
-		logger.notice("rpc runCommand: executing command '%s' in session %d on desktop '%s'", command, sessionId, desktop)
+		logger.notice("rpc runCommand: executing command '%s' in session %s on desktop '%s'", command, sessionId, desktop)
 		self.opsiclientd.runCommandInSession(
 			command=command, session_id=None if sessionId is None else str(sessionId), session_desktop=desktop, wait=False
 		)
@@ -379,11 +387,26 @@ class ControlInterface(PipeControlInterface):
 		encoding: str | None = None,
 		timeout: int = 300,
 	) -> str:
+		logger.notice(
+			"rpc execute: executing command %r (waitForEnding=%s, captureStderr=%s, timeout=%s)",
+			command,
+			waitForEnding,
+			captureStderr,
+			timeout,
+		)
 		func = run_script if isinstance(command, str) else run_command
-		proc = func(command, wait=waitForEnding, timeout=timeout, capture_output="both" if captureStderr else "stdout", encoding=encoding)
+		try:
+			proc = func(
+				command, wait=waitForEnding, timeout=timeout, capture_output="both" if captureStderr else "stdout", encoding=encoding
+			)
+		except ProcessError as err:
+			logger.info("rpc execute: command failed with exit code %s: %s", err.process.exit_code, err)
+			raise
+		logger.info("rpc execute: command finished with exit code %s", proc.exit_code if waitForEnding else "n/a (not waiting)")
 		return proc.get_output_text()
 
 	def logoffSession(self, session_id: str | None = None, username: str | None = None) -> None:
+		logger.notice("rpc logoffSession: logging off session (session_id=%s, username=%s)", session_id, username)
 		logoff_session(session_id=session_id, username=username)
 
 	def logoffCurrentUser(self) -> None:
@@ -391,6 +414,7 @@ class ControlInterface(PipeControlInterface):
 		logoff_session()
 
 	def lockSession(self, session_id: str | None = None, username: str | None = None) -> None:
+		logger.notice("rpc lockSession: locking session (session_id=%s, username=%s)", session_id, username)
 		lock_session(session_id=session_id, username=username)
 
 	def lockWorkstation(self) -> None:
@@ -427,6 +451,7 @@ class ControlInterface(PipeControlInterface):
 		return self._fireEvent(name=name, can_cancel=can_cancel, event_info=event_info)
 
 	def processActionRequests(self, product_ids: list[str] | None = None, visibilty: str | None = None) -> None:
+		logger.notice("rpc processActionRequests: processing action requests (product_ids=%s, visibility=%s)", product_ids, visibilty)
 		return self._processActionRequests(product_ids=product_ids, visibility=visibilty)
 
 	def setStatusMessage(self, sessionId: str, message: str) -> None:
@@ -440,6 +465,7 @@ class ControlInterface(PipeControlInterface):
 			logger.warning("Session does not match EventProcessingThread: %s", error, exc_info=True)
 
 	def isEventRunning(self, name: str) -> bool:
+		logger.notice("rpc isEventRunning: checking if event '%s' is running", name)
 		running = False
 		for ept in self.opsiclientd.getEventProcessingThreads():
 			if ept.event.eventConfig.getId() == name:
@@ -451,12 +477,14 @@ class ControlInterface(PipeControlInterface):
 		"""
 		Returns a list with running events.
 		"""
+		logger.notice("rpc getRunningEvents: getting running events")
 		running = [ept.event.eventConfig.getId() for ept in self.opsiclientd.getEventProcessingThreads()]
 		if not running:
 			logger.debug("Currently no event is running")
 		return running
 
 	def cancelEvents(self, ids: list[str] | None = None) -> bool:
+		logger.notice("rpc cancelEvents: cancelling events (ids=%s)", ids)
 		for ept in self.opsiclientd.getEventProcessingThreads():
 			if not ids or ept.event.eventConfig.getId() in ids:
 				ept.cancel()
@@ -464,6 +492,7 @@ class ControlInterface(PipeControlInterface):
 		return False
 
 	def isInstallationPending(self) -> bool:
+		logger.notice("rpc isInstallationPending: checking if installation is pending")
 		return to_bool(self.opsiclientd.isInstallationPending())
 
 	def getCurrentActiveDesktopName(self, sessionId: int | str | None = None) -> str | None:
@@ -478,17 +507,21 @@ class ControlInterface(PipeControlInterface):
 		logger.notice("rpc setCurrentActiveDesktopName: current active desktop name for session %s set to '%s'", sessionId, desktop)
 
 	def switchDesktop(self, desktop: str, sessionId: int | str | None = None) -> None:
+		logger.notice("rpc switchDesktop: switching to desktop '%s' (sessionId=%s)", desktop, sessionId)
 		self.opsiclientd.switchDesktop(desktop, None if sessionId is None else str(sessionId))
 
 	def getConfig(self) -> dict[str, str | int | float | bool | list[str] | dict[str, str]]:
+		logger.notice("rpc getConfig: getting config")
 		return self.opsiclientd.config.getDict()
 
 	def getConfigValue(self, section: str, option: str) -> str | int | float | bool | list[str] | dict[str, str]:
+		logger.notice("rpc getConfigValue: getting config value %s.%s", section, option)
 		section = to_string(section)
 		option = to_string(option)
 		return self.opsiclientd.config.get(section, option)
 
 	def setConfigValue(self, section: str, option: str, value: str | float | bool | list[str] | dict[str, str]) -> None:
+		logger.notice("rpc setConfigValue: setting config value %s.%s", section, option)
 		section = to_string(section)
 		option = to_string(option)
 		value = to_string(value)
@@ -499,16 +532,20 @@ class ControlInterface(PipeControlInterface):
 		self.setConfigValue(section, option, value)
 
 	def readConfigFile(self) -> None:
+		logger.notice("rpc readConfigFile: reading config file")
 		self.opsiclientd.config.readConfigFile()
 
 	def updateConfigFile(self, force: bool = False) -> None:
+		logger.notice("rpc updateConfigFile: updating config file (force=%s)", force)
 		self.opsiclientd.config.updateConfigFile(force)
 
 	def showPopup(self, message: str, mode: str = "prepend", addTimestamp: bool = True, displaySeconds: int = 0) -> None:
+		logger.notice("rpc showPopup: showing popup (mode=%s, displaySeconds=%s)", mode, displaySeconds)
 		message = to_string(message)
 		self.opsiclientd.showPopup(title="", message=message, mode=mode, addTimestamp=addTimestamp, displaySeconds=displaySeconds)
 
 	def deleteServerCerts(self) -> None:
+		logger.notice("rpc deleteServerCerts: deleting server certificates")
 		config = self.opsiclientd.config
 		cert_dir = config.get("global", "server_cert_dir")
 		if os.path.exists(cert_dir):
@@ -518,6 +555,7 @@ class ControlInterface(PipeControlInterface):
 				os.remove(os.path.join(cert_dir, filename))
 
 	def updateOpsiCaCert(self, ca_cert_pem: str) -> None:
+		logger.notice("rpc updateOpsiCaCert: updating opsi CA certificate")
 		config = self.opsiclientd.config
 		ca_certs: list[x509.Certificate] = []
 		for match in re.finditer(r"(-+BEGIN CERTIFICATE-+.*?-+END CERTIFICATE-+)", ca_cert_pem, re.DOTALL):
@@ -533,6 +571,7 @@ class ControlInterface(PipeControlInterface):
 				file.writelines(cert.public_bytes(encoding=serialization.Encoding.PEM) for cert in ca_certs)
 
 	def getActiveSessions(self) -> list[dict[str, str | int | bool | None]]:
+		logger.notice("rpc getActiveSessions: getting active sessions")
 		return [
 			{
 				"SessionId": session.id,
@@ -546,6 +585,7 @@ class ControlInterface(PipeControlInterface):
 		]
 
 	def getBackendInfo(self) -> dict[str, Any]:
+		logger.notice("rpc getBackendInfo: getting backend info")
 		return self.service_client.backend_info()  # ty: ignore[missing-attribute]
 
 	def getState(self, name: str, default: Any = None) -> Any:
@@ -555,6 +595,7 @@ class ControlInterface(PipeControlInterface):
 		:param name: Name of the state.
 		:param default: Default value if something goes wrong.
 		"""
+		logger.notice("rpc getState: getting state '%s'", name)
 		return self.opsiclientd.state.get(name, default)
 
 	def setState(self, name: str, value: Any) -> None:
@@ -564,20 +605,24 @@ class ControlInterface(PipeControlInterface):
 		:param name: Name of the State.
 		:param value: Value to set the state.
 		"""
+		logger.notice("rpc setState: setting state '%s'", name)
 		self.opsiclientd.state.set(name, value)
 
 	def updateComponent(self, component: str, url: str) -> None:
+		logger.notice("rpc updateComponent: updating component '%s' from %s", component, url)
 		if component != "opsiclientd":
 			raise ValueError(f"Invalid component {component}")
 		self.opsiclientd.self_update_from_url(url)
 
 	def execPythonCode(self, code: str) -> Any:
 		"""Execute lines of python code, returns the result of the last line"""
+		logger.notice("rpc execPythonCode: executing python code:\n%s", code)
 		code_lines = code.split("\n")
 		exec("\n".join(code_lines[:-1]))
 		return eval(code_lines[-1])
 
 	def loginUser(self, username: str, password: str) -> None:
+		logger.notice("rpc loginUser: logging in user '%s'", username)
 		secret_filter.add_secrets(password)
 		try:
 			if "\\" in username:
@@ -593,12 +638,14 @@ class ControlInterface(PipeControlInterface):
 			raise
 
 	def loginOpsiSetupUser(self, admin: bool = True, recreate_user: bool = False) -> None:
+		logger.notice("rpc loginOpsiSetupUser: logging in opsisetupuser (admin=%s, recreate_user=%s)", admin, recreate_user)
 		for session_id in get_user_session_ids(OPSI_SETUP_USER_NAME):
 			logoff_session(session_id)
 		user_info = self.opsiclientd.createOpsiSetupUser(admin=admin, delete_existing=recreate_user)
 		self.opsiclientd.loginUser(socket.gethostname().upper(), user_info["name"], user_info["password"])
 
 	def getOpenFiles(self, process_filter: str = ".*", path_filter: str = ".*") -> list[dict[str, str]]:
+		logger.notice("rpc getOpenFiles: getting open files (process_filter='%s', path_filter='%s')", process_filter, path_filter)
 		re_process_filter = re.compile(process_filter, flags=re.IGNORECASE)
 		re_path_filter = re.compile(path_filter, flags=re.IGNORECASE)
 
@@ -718,7 +765,7 @@ class ControlInterface(PipeControlInterface):
 		self,
 		script_content: str,
 	) -> dict[str, Any]:
-		logger.notice("Executing opsi script content")
+		logger.notice("rpc runOpsiScriptContent: executing opsi script content (%d characters)", len(script_content))
 
 		opsi_script = Path(self.opsiclientd.config.get("action_processor", "local_dir")) / self.opsiclientd.config.get(
 			"action_processor", "filename"
@@ -774,6 +821,14 @@ class ControlInterface(PipeControlInterface):
 		remove_user: bool = False,
 		wait_for_ending: bool | int = False,
 	) -> None:
+		logger.notice(
+			"rpc runAsOpsiSetupUser: running %r as opsisetupuser (admin=%s, recreate_user=%s, remove_user=%s, wait_for_ending=%s)",
+			command,
+			admin,
+			recreate_user,
+			remove_user,
+			wait_for_ending,
+		)
 		if not is_windows():
 			raise NotImplementedError()
 
@@ -965,9 +1020,11 @@ class ControlInterface(PipeControlInterface):
 			self._run_as_opsi_setup_user_lock.release()
 
 	def removeOpsiSetupUser(self) -> None:
+		logger.notice("rpc removeOpsiSetupUser: removing opsisetupuser")
 		self.opsiclientd.cleanup_opsi_setup_user()
 
 	def runOnShutdown(self) -> bool:
+		logger.notice("rpc runOnShutdown: running on_shutdown handling")
 		on_shutdown_active = False
 		for event_config in getEventConfigs().values():
 			if event_config["name"] == "on_shutdown" and event_config["active"]:
@@ -1004,6 +1061,7 @@ class ControlInterface(PipeControlInterface):
 		user_message: str | None = None,
 		user_message_valid_until: int = 0,
 	) -> list[str]:
+		logger.notice("rpc messageOfTheDayUpdated: updating message of the day")
 		return self.opsiclientd.updateMOTD(
 			device_message=device_message,
 			device_message_valid_until=device_message_valid_until,
@@ -1012,6 +1070,7 @@ class ControlInterface(PipeControlInterface):
 		)
 
 	def downloadFromDepot(self, product_id: str, destination: str, sub_path: str | None = None) -> None:
+		logger.notice("rpc downloadFromDepot: downloading product '%s' (sub_path=%s) to '%s'", product_id, sub_path, destination)
 		assert self.opsiclientd._permanent_service_connection, "Need permanent service connection for downloadFromDepot"
 		download_from_depot(
 			product_id=product_id,
@@ -1021,6 +1080,7 @@ class ControlInterface(PipeControlInterface):
 		)
 
 	def getLogs(self, log_types: list[str] | None = None, max_age_days: int = 0) -> str:
+		logger.notice("rpc getLogs: collecting logs (log_types=%s, max_age_days=%s)", log_types, max_age_days)
 		file_path = self.opsiclientd.collectLogfiles(types=log_types, max_age_days=max_age_days)
 		assert self.opsiclientd._permanent_service_connection, "Need permanent service connection for getLogs"
 		logger.notice("Delivering file %s", file_path)
@@ -1031,6 +1091,7 @@ class ControlInterface(PipeControlInterface):
 			return json.loads(response.content.decode("utf-8"))
 
 	def replaceOpsiHostKey(self, new_key: str | None = None) -> None:
+		logger.notice("rpc replaceOpsiHostKey: replacing opsi host key")
 		if not new_key:
 			new_key = generate_opsi_host_key()
 		secret_filter.add_secrets(new_key)
@@ -1058,6 +1119,7 @@ class ControlInterface(PipeControlInterface):
 		self.opsiclientd.restart(2)
 
 	def getProcessInfo(self, interval: float = 5.0) -> dict[str, Any]:
+		logger.notice("rpc getProcessInfo: collecting process info (interval=%s)", interval)
 		info: dict[str, Any] = {"threads": []}
 		proc = psutil.Process()
 		proc.cpu_percent()
@@ -1092,20 +1154,24 @@ class ControlInterface(PipeControlInterface):
 		return info
 
 	def getLocalizationInfo(self) -> dict[str, Any]:
+		logger.notice("rpc getLocalizationInfo: getting localization info")
 		return get_translation_info()
 
 	def translateMessage(self, message: str) -> str:
+		logger.notice("rpc translateMessage: translating message")
 		return _(message)
 
 	def showDialog(self, title: str, message: str, timeout: float, buttons: list[dict]) -> dict[str, Any]:
 		"""
 		Show a dialog window on all desktops.
 		"""
+		logger.notice("rpc showDialog: showing dialog '%s' (timeout=%s)", title, timeout)
 		from opsiclientd.Opsiclientd import DialogButton
 
 		return self.opsiclientd.showDialog(title=title, message=message, timeout=timeout, buttons=[DialogButton(**b) for b in buttons])
 
 	def isServiceMessagebusConnected(self) -> bool:
+		logger.notice("rpc isServiceMessagebusConnected: checking messagebus connection")
 		return PermanentServiceConnection(self.opsiclientd).service_client.messagebus_connected
 
 
