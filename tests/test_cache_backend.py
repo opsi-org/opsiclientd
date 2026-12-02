@@ -336,6 +336,85 @@ def test_attributes_without_column_are_ignored(tmp_path: Path) -> None:
 		assert backend._sql.getRow(session, "select `newAttribute` from `PRODUCT_ON_CLIENT` where `productId` = 'my_prod'") == ["value"]
 
 
+def test_cache_attributes_of_product_on_client_are_not_stored(tmp_path: Path) -> None:
+	read_backend = create_backend(tmp_path, "read")
+	fill_backend(read_backend)
+	cache_attributes = {"cacheRequest": "cache", "cacheStatus": "cached", "cacheVersion": "1.0-2", "cacheInfo": "info"}
+
+	def with_cache_attributes() -> ProductOnClient:
+		product_on_client = read_backend.productOnClient_getObjects(productId="my_prod")[0]
+		vars(product_on_client).update(cache_attributes)
+		return product_on_client
+
+	def stored_cache_attributes(backend: SQLiteBackend) -> list[Any]:
+		with backend._sql.session() as session:
+			return backend._sql.getRow(
+				session,
+				"select `cacheRequest`, `cacheStatus`, `cacheVersion`, `cacheInfo` from `PRODUCT_ON_CLIENT` where `productId` = 'my_prod'",
+			)
+
+	write_backend = create_backend(tmp_path, "write")
+	# Even a table with columns for the attributes does not store them
+	with write_backend._sql.session() as session:
+		for column in cache_attributes:
+			write_backend._sql.execute(session, f"ALTER TABLE `PRODUCT_ON_CLIENT` ADD COLUMN `{column}` varchar(64);")
+
+	product_on_client = with_cache_attributes()
+	write_backend.host_insertObject(OpsiClient(id=CLIENT1_ID))
+	write_backend.productOnClient_insertObject(product_on_client)
+	assert stored_cache_attributes(write_backend) == [None, None, None, None]
+	write_backend.productOnClient_updateObject(product_on_client)
+	assert stored_cache_attributes(write_backend) == [None, None, None, None]
+
+	# No warning for attributes that are ignored on purpose
+	assert write_backend._sql.ignored_columns == set()
+	product_on_client = write_backend.productOnClient_getObjects(productId="my_prod")[0]
+	assert [getattr(product_on_client, attribute) for attribute in cache_attributes] == [None] * 4
+
+	# Replication
+	replicated_backend = create_backend(tmp_path, "replicated")
+	BackendReplicator(read_backend, replicated_backend).replicate()
+	assert replicated_backend.productOnClient_getObjects(productId="my_prod")
+
+
+def test_sync_to_master_does_not_write_cache_attributes(tmp_path: Path) -> None:
+	work_backend = create_backend(tmp_path, "work")
+	snapshot_backend = create_backend(tmp_path, "snapshot")
+	fill_backend(work_backend)
+	fill_backend(snapshot_backend)
+	product_on_client = work_backend.productOnClient_getObjects(productId="my_prod")[0]
+	master_product_on_client = product_on_client.clone()
+	vars(master_product_on_client).update({"cacheRequest": "cache", "cacheStatus": "cached", "cacheVersion": "1.0-2"})
+	master_backend = MagicMock()
+	master_backend.productOnClient_getObjects.return_value = [master_product_on_client]
+	master_backend.productOnDepot_getObjects.return_value = []
+
+	cache_backend = ClientCacheBackend(
+		workBackend=work_backend,
+		snapshotBackend=snapshot_backend,
+		masterBackend=master_backend,
+		clientId=CLIENT1_ID,
+		depotId=DEPOT_ID,
+		backendInfo={},
+		auditHardwareConfigFile=str(tmp_path / "hwaudit.json"),
+	)
+	product_on_client.setActionProgress("installing")
+	work_backend.productOnClient_updateObject(product_on_client)
+	modifications = [{"command": "update", "objectClass": "ProductOnClient", "ident": product_on_client.getIdent()}]
+
+	cache_backend._updateMasterFromWorkBackend(modifications)
+	updated = master_backend.productOnClient_updateObjects.call_args.args[0]
+	assert [(p.actionProgress, p.cacheRequest, p.cacheStatus, p.cacheVersion, p.cacheInfo) for p in updated] == [
+		("installing", None, None, None, None)
+	]
+
+	# The attributes differ on the server, this does not prevent the deletion
+	master_backend.reset_mock()
+	master_backend.productOnClient_getObjects.return_value = [master_product_on_client]
+	cache_backend._updateMasterFromWorkBackend([{**modifications[0], "command": "delete"}])
+	assert len(master_backend.productOnClient_deleteObjects.call_args.args[0]) == 1
+
+
 def test_credentials(tmp_path: Path) -> None:
 	backend = create_backend(tmp_path, "credentials")
 	backend.host_insertObject(OpsiDepotserver(id=DEPOT_ID, opsiHostKey="b" * 32))

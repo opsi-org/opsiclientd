@@ -68,6 +68,14 @@ _OBJECT_CLASS_TABLES: dict[type, str] = {
 	ProductPropertyState: "PRODUCT_PROPERTY_STATE",
 }
 
+# Attributes that are never stored, also if the table has a column for them.
+# actionSequence is only calculated when reading.
+# The cache attributes are read and written by the product cache service directly on the config server,
+# they must neither be served from nor written back by the config cache.
+_UNSTORED_ATTRIBUTES: dict[type, frozenset[str]] = {
+	ProductOnClient: frozenset({"actionSequence", "cacheRequest", "cacheStatus", "cacheVersion", "cacheInfo"}),
+}
+
 
 class SQLiteObjectBackendModificationTracker(BackendModificationListener):
 	"""
@@ -315,11 +323,10 @@ class SQLiteBackend(ConfigDataBackend):
 
 	def _objectToDatabaseHash(self, object: Any) -> dict[str, Any]:
 		_hash = object.toHash()
-		if object.getType() == "ProductOnClient":
-			try:
-				del _hash["actionSequence"]
-			except KeyError:
-				pass  # not there - can be
+		for unstored_class, unstored_attributes in _UNSTORED_ATTRIBUTES.items():
+			if isinstance(object, unstored_class):
+				for attribute in unstored_attributes:
+					_hash.pop(attribute, None)
 
 		if issubclass(object.__class__, Relationship):
 			try:
@@ -336,16 +343,17 @@ class SQLiteBackend(ConfigDataBackend):
 		return _hash
 
 	def _getUnstoredAttributes(self, objectClass: type) -> set[str]:
+		unstored = set(_UNSTORED_ATTRIBUTES.get(objectClass, ()))
 		table = _OBJECT_CLASS_TABLES.get(objectClass)
 		if not table:
-			return set()
+			return unstored
 		with self._sql.session() as session:
 			columns = self._sql.getColumns(session, table)
 		if columns is None:
-			return set()
+			return unstored
 		# Relationships are stored without type
 		stored = {"type", *columns}
-		return {attribute for attribute in get_possible_class_attributes(objectClass) if attribute.lower() not in stored}
+		return unstored | {attribute for attribute in get_possible_class_attributes(objectClass) if attribute.lower() not in stored}
 
 	def _objectAttributeToDatabaseAttribute(self, objectClass: type, attribute: str) -> str:
 		if attribute == "id":
