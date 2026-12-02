@@ -814,7 +814,19 @@ class EventProcessingThread(threading.Thread):
 			additionalParams = f'/usercontext "{user}" /normalwindow'
 			if state.get("smart_cache_active", False):
 				assert self.opsiclientd
-				with self.opsiclientd.getCacheService().use_cached_login_products(login_products):
+				installed_product_ids = {
+					poc.productId
+					for poc in self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
+						clientId=config.get("global", "host_id"),
+						productType="LocalbootProduct",
+						installationStatus="installed",
+						productId=[product.id for product in login_products],
+						attributes=["productId"],
+					)
+				}
+				with self.opsiclientd.getCacheService().use_cached_login_products(
+					[product for product in login_products if product.id in installed_product_ids]
+				):
 					self.runActions(productInfo, additionalParams)
 			else:
 				self.runActions(productInfo, additionalParams)

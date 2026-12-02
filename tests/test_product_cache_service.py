@@ -285,6 +285,10 @@ def test_smart_login_validates_all_products_before_running(
 		{"productId": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion}
 		for product in (first, second)
 	]
+	service.productOnClient_getObjects.return_value = [
+		ProductOnClient(productId=product.id, productType="LocalbootProduct", clientId="client.opsi.test", installationStatus="installed")
+		for product in (first, second)
+	]
 	with (
 		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service),
 		patch("opsiclientd.EventProcessing.logger.exception") as log_exception,
@@ -303,8 +307,61 @@ def test_smart_login_validates_all_products_before_running(
 		thread.runActions.assert_not_called()
 		monkeypatch.setitem(State()._state, "smart_cache_active", False)
 		service.product_getObjects.return_value = [first, second]
+		service.productOnClient_getObjects.reset_mock()
 		thread.processUserLoginActions()
 		thread.runActions.assert_called_once()
+		service.productOnClient_getObjects.assert_not_called()
+
+
+def test_smart_login_ignores_products_not_installed_on_client(
+	smart_product_cache: ProductCacheService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	cache = smart_product_cache
+	installed = add_cached_login_test_product(cache, "installed", "login.ins", 1)
+	not_installed = LocalbootProduct(id="not-installed", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	unknown = LocalbootProduct(id="unknown", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	no_state = LocalbootProduct(id="no-state", productVersion="1", packageVersion="1", userLoginScript="login.ins")
+	products = [installed, not_installed, unknown, no_state]
+	thread = EventProcessingThread.__new__(EventProcessingThread)
+	thread.opsiclientd = MagicMock()
+	thread.event = MagicMock()
+	thread.event.eventInfo = {"User": "testuser"}
+	thread.setStatusMessage = MagicMock()
+	thread.runActions = MagicMock()
+	thread._should_cancel = False
+	thread.opsiclientd.getCacheService.return_value.use_cached_login_products = cache.use_cached_login_products
+	service = MagicMock()
+	service.product_getObjects.return_value = products
+	service.configState_getClientToDepotserver.return_value = [{"depotId": "depot.test"}]
+	service.productOnDepot_getIdents.return_value = [
+		{"productId": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion}
+		for product in products
+	]
+	service.productOnClient_getObjects.return_value = [
+		ProductOnClient(productId=installed.id, productType="LocalbootProduct", clientId="client.opsi.test", installationStatus="installed")
+	]
+	monkeypatch.setitem(OpsiclientdConfig()._config["global"], "host_id", "client.opsi.test")
+	with patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service):
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		assert [product.id for product in thread.runActions.call_args.args[0]] == [product.id for product in products]
+		service.productOnClient_getObjects.assert_called_once_with(
+			clientId="client.opsi.test",
+			productType="LocalbootProduct",
+			installationStatus="installed",
+			productId=[product.id for product in products],
+			attributes=["productId"],
+		)
+		thread.runActions.reset_mock()
+		service.productOnClient_getObjects.return_value = []
+		thread.processUserLoginActions()
+		thread.runActions.assert_called_once()
+		thread.runActions.reset_mock()
+		service.productOnClient_getObjects.side_effect = RuntimeError("service unavailable")
+		with pytest.raises(RuntimeError, match="service unavailable"):
+			thread.processUserLoginActions()
+		thread.runActions.assert_not_called()
+		assert thread._should_cancel
 
 
 def test_cache_product(tmp_path: Path) -> None:
