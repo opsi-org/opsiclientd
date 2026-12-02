@@ -181,7 +181,7 @@ class BaseMiddleware:
 					raise BackendAuthenticationError(f"Authentication of host '{host_id}' failed")
 				session.username = host_id
 				session.authenticated = True
-				logger.info("Host %r authenticated from %r", session.username, session.client_addr)
+				logger.notice("Host %r authenticated from %r", session.username, session.client_addr)
 				return
 
 			if not self._auth_module:
@@ -193,7 +193,7 @@ class BaseMiddleware:
 
 			session.username = auth.username
 			session.authenticated = True
-			logger.info("User %r authenticated from %r", session.username, session.client_addr)
+			logger.notice("User %r authenticated from %r", session.username, session.client_addr)
 		except:
 			if unauthenticated_access_allowed(scope):
 				raise
