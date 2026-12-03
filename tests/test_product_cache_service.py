@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1324,7 +1324,7 @@ def test_known_pre_cache_products_survive_restart(pre_cache_environment: CacheSt
 
 
 @contextmanager
-def recorded_cached_products(environment: CacheStatusEnvironment) -> Iterator[list[str]]:
+def recorded_cached_products(environment: CacheStatusEnvironment) -> Generator[list[str]]:
 	"""The products that are cached (downloaded or verified) while the context is active."""
 	cached_products: list[str] = []
 	cache_product = ProductCacheService._cacheProduct

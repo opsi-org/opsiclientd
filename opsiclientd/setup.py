@@ -15,6 +15,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509.oid import NameOID
@@ -81,7 +82,7 @@ def setup_ssl(full: bool = False) -> None:
 	create = False
 	exists_self_signed = False
 	srv_crt: x509.Certificate | None = None
-	srv_key: RSAPrivateKey | None = None
+	srv_key: RSAPrivateKey | EllipticCurvePrivateKey | None = None
 	if not os.path.exists(key_file) or not os.path.exists(cert_file):
 		create = True
 	else:
