@@ -10,7 +10,6 @@ opsiclientd.nonfree.CacheService
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -27,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from opsi.crypt.hash import hash_file
 from opsi.crypt.secret import SecretAlphabet, generate_secret
 from opsi.exception import OpsiServiceError
 from opsi.logging import get_logger, log_context
@@ -76,7 +76,7 @@ logger = get_logger()
 
 def get_content_file_hash(path: Path) -> str:
 	"""Identity of the content of a package, the package content file lists the checksum of every file."""
-	return hashlib.sha256(path.read_bytes()).hexdigest()
+	return hash_file(path, "blake3")
 
 
 class CacheStatusValue(StrEnum):
