@@ -13,7 +13,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import tempfile
 import threading
 import time
 from collections.abc import Collection, Generator, Iterable
@@ -34,6 +33,7 @@ from opsi.opsi.package import PackageContentFileEntryType, parse_package_content
 from opsi.opsi.service.model.object import Product, ProductOnClient, ProductOnDepot
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
+from opsi.system.file.temp import TempDir
 
 from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEventGenerator
@@ -2109,8 +2109,8 @@ class ProductCacheService(threading.Thread):
 			depot_source = None
 			try:
 				depot_source = self._get_depot_source(product_id)
-				with tempfile.TemporaryDirectory(dir=self._temp_dir) as temp_dir:
-					content_file = Path(temp_dir) / f"{product_id}.files"
+				with TempDir(base_dir=self._temp_dir) as temp_dir:
+					content_file = temp_dir / f"{product_id}.files"
 					depot_source.download(f"{product_id}/{product_id}.files", str(content_file), continue_event=self._continue_event)
 					depot_hash = get_content_file_hash(content_file)
 			finally:
