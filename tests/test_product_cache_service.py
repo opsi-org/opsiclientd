@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -825,6 +826,7 @@ class FakeConfigService:
 		# Pending pre-cache requests: installation status, product version and package version of the client
 		self.cache_requests: dict[str, tuple[str, str | None, str | None]] = {}
 		self.updates: list[ProductOnClient] = []
+		self.package_version = "1"
 
 	def productOnClient_updateObjects(self, productOnClients: list[ProductOnClient]) -> None:
 		for product_on_client in productOnClients:
@@ -866,14 +868,20 @@ class FakeConfigService:
 
 	def productOnDepot_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[ProductOnDepot]:
 		return [
-			ProductOnDepot(depotId=DEPOT_ID, productType="LocalbootProduct", productId=path.name, productVersion="1.0", packageVersion="1")
+			ProductOnDepot(
+				depotId=DEPOT_ID,
+				productType="LocalbootProduct",
+				productId=path.name,
+				productVersion="1.0",
+				packageVersion=self.package_version,
+			)
 			for path in sorted(self.depot_path.iterdir())
 			if "productId" not in filter
 			or path.name in ([filter["productId"]] if isinstance(filter["productId"], str) else filter["productId"])
 		]
 
 	def product_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Product]:
-		return [LocalbootProduct(id=filter["id"], productVersion="1.0", packageVersion="1", name=filter["id"])]
+		return [LocalbootProduct(id=filter["id"], productVersion="1.0", packageVersion=self.package_version, name=filter["id"])]
 
 	def host_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Host]:
 		return [OpsiDepotserver(id=DEPOT_ID, depotRemoteUrl=f"file://{self.depot_path}")]
@@ -1254,3 +1262,55 @@ def test_known_pre_cache_products_survive_restart(pre_cache_environment: CacheSt
 	restarted = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
 
 	assert restarted._known_pre_cache_product_ids() == {"prod2"}
+
+
+@contextmanager
+def recorded_cached_products(environment: CacheStatusEnvironment) -> Iterator[list[str]]:
+	"""The products that are cached (downloaded or verified) while the context is active."""
+	cached_products: list[str] = []
+	cache_product = ProductCacheService._cacheProduct
+
+	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
+		cached_products.append(product_id)
+		cache_product(self, product_id, needed_products)
+
+	with patch.object(ProductCacheService, "_cacheProduct", recording_cache_product):
+		yield cached_products
+
+
+def test_current_pre_cache_product_is_not_verified_again(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	environment.cache_products()
+
+	# The recorded content survives a restart of the service
+	environment.service = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
+	with recorded_cached_products(environment) as cached_products:
+		environment.cache_products()
+
+	assert cached_products == []
+	assert environment.config_service.updates == []
+	assert environment.config_service.status("prod2") == ("cached", "1.0-1", "")
+
+
+@pytest.mark.parametrize("change", ["content", "package_version", "no_record", "entry_deleted"])
+def test_pre_cache_product_is_cached_again_if_it_is_not_current(pre_cache_environment: CacheStatusEnvironment, change: str) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	environment.cache_products()
+	if change == "content":
+		environment.write_depot_product("prod2", b"changed content with the same version")
+	elif change == "package_version":
+		environment.config_service.package_version = "2"
+	elif change == "no_record":
+		environment.service._state["cached_products"].pop("prod2")
+	else:
+		environment.service.clear_cache()
+
+	with recorded_cached_products(environment) as cached_products:
+		environment.cache_products()
+
+	assert cached_products == ["prod2"]
+	expected_version = "1.0-2" if change == "package_version" else "1.0-1"
+	assert environment.config_service.status("prod2") == ("cached", expected_version, "")
+	assert environment.service._state["cached_products"]["prod2"]["contentHash"]

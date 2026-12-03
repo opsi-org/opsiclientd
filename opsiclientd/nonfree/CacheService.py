@@ -10,9 +10,11 @@ opsiclientd.nonfree.CacheService
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Collection, Generator, Iterable
@@ -70,6 +72,11 @@ CACHING_RETRY_CONFIG = RetryConfig(
 	wait_max=30,
 )
 logger = get_logger()
+
+
+def get_content_file_hash(path: Path) -> str:
+	"""Identity of the content of a package, the package content file lists the checksum of every file."""
+	return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class CacheStatusValue(StrEnum):
@@ -1412,6 +1419,8 @@ class ProductCacheService(threading.Thread):
 		)
 		try:
 			for product_id in product_ids:
+				if self._pre_cache_product_is_current(product_id):
+					continue
 				try:
 					for attempt in Retry(CACHING_RETRY_CONFIG):
 						with attempt:
@@ -1964,6 +1973,7 @@ class ProductCacheService(threading.Thread):
 				"productVersion": products[0].productVersion,
 				"packageVersion": products[0].packageVersion,
 				"userLoginScript": products[0].userLoginScript,
+				"contentHash": get_content_file_hash(Path(local_package_content_file)),
 				"completed": time.time(),
 			}
 			state.set("product_cache_service", self._state)
@@ -1981,6 +1991,13 @@ class ProductCacheService(threading.Thread):
 		if event_id:
 			timeline.setEventEnd(event_id)
 
+		self._release_depot_source(depot_source)
+
+		if exception is not None:
+			raise exception
+		logger.info("Finished _cacheProduct for product '%s'", productId)
+
+	def _release_depot_source(self, depot_source: DepotSource | None) -> None:
 		if depot_source:
 			try:
 				depot_source.close()
@@ -1994,6 +2011,52 @@ class ProductCacheService(threading.Thread):
 			except Exception as err:
 				logger.warning(err)
 
-		if exception is not None:
-			raise exception
-		logger.info("Finished _cacheProduct for product '%s'", productId)
+	def _pre_cache_product_is_current(self, product_id: str) -> bool:
+		"""
+		Check if the pre-cache product is cached in the version and with the content of the master depot (PC-PRE-VAL-2).
+
+		The content file of the depot is compared with the content file that was recorded
+		when caching completed, because the content file in the cache entry is replaced before a download succeeded (PC-PRE-VAL-3).
+		If anything is unclear, the product is not current and cached again.
+		"""
+		try:
+			reported = self._reported_cache_status.get(product_id)
+			metadata = self._state["cached_products"].get(product_id)
+			product_dir = self._product_cache_dir / product_id
+			if (
+				not reported
+				or reported.status != CacheStatusValue.CACHED
+				or not metadata
+				or not metadata.get("completed")
+				or not metadata.get("contentHash")
+				or not (product_dir / f"{product_id}.files").is_file()
+			):
+				return False
+
+			depot_id = config.get("depot_server", "master_depot_id")
+			product_on_depots = self.service_client.productOnDepot_getObjects(depotId=depot_id, productId=product_id)  # ty: ignore[missing-attribute]
+			if not product_on_depots:
+				return False
+			depot_version = f"{product_on_depots[0].productVersion}-{product_on_depots[0].packageVersion}"
+			cached_version = f"{metadata.get('productVersion')}-{metadata.get('packageVersion')}"
+			if depot_version != cached_version or reported.version != depot_version:
+				logger.info("Pre-cache product '%s' is cached in version %s, the depot has %s", product_id, cached_version, depot_version)
+				return False
+
+			depot_source = None
+			try:
+				depot_source = self._get_depot_source(product_id)
+				with tempfile.TemporaryDirectory(dir=self._temp_dir) as temp_dir:
+					content_file = Path(temp_dir) / f"{product_id}.files"
+					depot_source.download(f"{product_id}/{product_id}.files", str(content_file), continue_event=self._continue_event)
+					depot_hash = get_content_file_hash(content_file)
+			finally:
+				self._release_depot_source(depot_source)
+			if depot_hash != metadata["contentHash"]:
+				logger.info("The content of pre-cache product '%s' has changed on the depot", product_id)
+				return False
+		except Exception as err:
+			logger.warning("Failed to check if pre-cache product '%s' is current: %s", product_id, err)
+			return False
+		logger.info("Pre-cache product '%s' is current", product_id)
+		return True
