@@ -29,7 +29,7 @@ from opsi.crypt.secret import SecretAlphabet, generate_secret
 from opsi.exception import OpsiServiceError
 from opsi.logging import get_logger, log_context
 from opsi.opsi.package import PackageContentFileEntryType, parse_package_content_file
-from opsi.opsi.service.model.object import Product, ProductOnClient
+from opsi.opsi.service.model.object import Product, ProductOnClient, ProductOnDepot
 from opsi.opsi.service.model.type import to_bool, to_int, to_product_id_list
 from opsi.retry import Retry, RetryConfig
 
@@ -62,6 +62,13 @@ sync_completed_lock = threading.Lock()
 RETENTION_HEARTBEAT_INTERVAL_DIFF = 10.0
 MIN_HEARTBEAT_INTERVAL = 1.0
 PRODUCT_CACHING_RETRY_INTERVAL = 60.0
+CACHING_RETRY_CONFIG = RetryConfig(
+	on=(OpsiServiceError, OSError),
+	attempts=3,
+	timeout=36000,
+	wait_initial=10,
+	wait_max=30,
+)
 logger = get_logger()
 
 
@@ -230,10 +237,15 @@ class CacheService(threading.Thread):
 		assert self._configCacheService
 		return self._configCacheService._backendTracker.getModifications()
 
-	def isProductCacheServiceWorking(self) -> bool:
+	def isCachingActionProducts(self) -> bool:
 		self.initializeProductCacheService()
 		assert self._productCacheService
-		return self._productCacheService.isWorking()
+		return self._productCacheService.isCachingActionProducts()
+
+	def reset_fulfilled_cache_requests(self) -> None:
+		self.initializeProductCacheService()
+		assert self._productCacheService
+		self._productCacheService.reset_fulfilled_cache_requests()
 
 	def cacheProducts(
 		self,
@@ -255,7 +267,7 @@ class CacheService(threading.Thread):
 
 		self.initializeProductCacheService()
 		assert self._productCacheService
-		if not self._productCacheService.isWorking():
+		if not self._productCacheService.isCachingActionProducts():
 			if self._configCacheService and self._configCacheService.syncConfigToServerError:
 				raise RuntimeError("Failed to cache products because config sync to server failed")
 
@@ -278,7 +290,7 @@ class CacheService(threading.Thread):
 			if self._productCacheService.isWaitingForTransferSlot() and not waitForTransferSlot:
 				logger.notice("Product caching is waiting for transfer slot, but waitForTransferSlot is False, returning")
 				return False
-			if not self._productCacheService.isWorking():
+			if not self._productCacheService.isCachingActionProducts():
 				logger.info("Product caching finished")
 				return True
 			time.sleep(1)
@@ -801,6 +813,7 @@ class ProductCacheService(threading.Thread):
 		self._stop_event = threading.Event()
 		self._running = False
 		self._working = False
+		self._pre_caching = False
 		self._state: dict[str, Any] = {}
 		self._cache_dir_sizes: dict[str, int] = {}
 		self._cache_dir_lock = threading.RLock()
@@ -909,6 +922,14 @@ class ProductCacheService(threading.Thread):
 	def isWorking(self) -> bool:
 		return self._working
 
+	def isCachingActionProducts(self) -> bool:
+		"""
+		Whether action products are being cached, or are to be cached because a new caching run is requested.
+
+		Pre-caching (PC-PRE-PRIO-2) is not counted, it must neither delay nor skip the caching of action products.
+		"""
+		return self._working and (not self._pre_caching or self._cache_products_requested)
+
 	def isWaitingForTransferSlot(self) -> bool:
 		return self._waiting_for_transfer_slot
 
@@ -954,7 +975,6 @@ class ProductCacheService(threading.Thread):
 			self._waiting_for_transfer_slot = False
 			logger.notice("Starting to cache products")
 			self._cacheProducts()
-			self._cache_products_requested = False
 			logger.info("Finished caching products")
 			return None
 		finally:
@@ -1141,7 +1161,9 @@ class ProductCacheService(threading.Thread):
 			self._product_cache_target_size / 1_000_000,
 			needed_space_target / 1_000_000,
 		)
-		self._freeProductCacheSpace(needed_space=needed_space_target, needed_products=needed_products, strict=False)
+		# Entries of pre-cache products are never trimmed (PC-PRE-SPACE-1)
+		protected_products = [*(needed_products or []), *self._known_pre_cache_product_ids()]
+		self._freeProductCacheSpace(needed_space=needed_space_target, needed_products=protected_products, strict=False)
 
 	def _freeProductCacheSpace(self, needed_space: int = 0, needed_products: list[str] | None = None, *, strict: bool = True) -> int:
 		"""
@@ -1175,7 +1197,9 @@ class ProductCacheService(threading.Thread):
 				size: int
 				mtime: float = 0.0
 				login_script: bool = False
+				pre_cache: bool = False
 
+			pre_cache_base_product_ids = {product_id.split("--")[0] for product_id in self._known_pre_cache_product_ids()}
 			deletable_products: list[DeletableProduct] = []
 			for product_cache_dir in self._product_cache_dir.iterdir():
 				product_id = product_cache_dir.name
@@ -1195,6 +1219,7 @@ class ProductCacheService(threading.Thread):
 					product_id=product_id,
 					size=self._cache_dir_sizes.get(product_id, 0),
 					login_script=login_script,
+					pre_cache=base_product_id in pre_cache_base_product_ids,
 				)
 				package_content_file = product_cache_dir / f"{product_id}.files"
 				if package_content_file.exists():
@@ -1221,8 +1246,8 @@ class ProductCacheService(threading.Thread):
 				logger.notice("No product cache space can be freed")
 				return 0
 
-			# Sort deletable products by mtime (older first)
-			deletable_products.sort(key=lambda p: (p.login_script, p.mtime))
+			# Pre-cache entries are deleted last (PC-PRE-SPACE-2), then login products, oldest first
+			deletable_products.sort(key=lambda p: (p.pre_cache, p.login_script, p.mtime))
 
 			freed_space = 0
 			while freed_space < needed_space:
@@ -1251,13 +1276,167 @@ class ProductCacheService(threading.Thread):
 		logger.notice("%0.2f MB of product cache freed", freed_space / 1_000_000)
 		return freed_space
 
+	def _pre_caching_enabled(self) -> bool:
+		"""Pre-cache requests are handled in SmartCache mode if the config server supports the cache attributes (PC-PRE-ACT-1)."""
+		return bool(state.get("smart_cache_active", False)) and self._cache_status_supported
+
+	def _known_pre_cache_product_ids(self) -> set[str]:
+		"""The products with a pending pre-cache request as of the last caching run, available without a connection to the server."""
+		return set(self._state.get("pre_cache_product_ids", []))
+
+	def _set_known_pre_cache_product_ids(self, product_ids: Iterable[str]) -> None:
+		sorted_product_ids = sorted(set(product_ids))
+		if self._state.get("pre_cache_product_ids", []) != sorted_product_ids:
+			self._state["pre_cache_product_ids"] = sorted_product_ids
+			state.set("product_cache_service", self._state)
+
+	def _get_mshotfix_package(self, product_on_depot_ids: Collection[str]) -> str | None:
+		"""Determine the mshotfix package for the system, if it is available on the depot."""
+		package = get_mshotfix_package_name()
+		logger.info("Determined system specific mshotfix package: %s", package)
+		if package and package in product_on_depot_ids:
+			logger.info("Requested to cache product mshotfix => additionaly caching system specific mshotfix product: %s", package)
+			return package
+		logger.error("Did not find release-specific mshotfix package")
+		return None
+
+	def _get_pending_cache_requests(self, include_product_ids: list[str] | None = None) -> list[ProductOnClient]:
+		return self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
+			attributes=["cacheRequest", "installationStatus", "productVersion", "packageVersion"],
+			productType="LocalbootProduct",
+			clientId=config.get("global", "host_id"),
+			cacheRequest="cache",
+			productId=include_product_ids or [],
+		)
+
+	def _reset_fulfilled_cache_requests(
+		self, requests: list[ProductOnClient], depot_versions: dict[str, tuple[str, str]]
+	) -> list[ProductOnClient]:
+		"""
+		Reset the requests of products that are installed in the version of the master depot (PC-PRE-REQ-3).
+
+		Errors are logged, a request that cannot be reset is reset in a later run. Returns the requests that are still pending.
+		"""
+		pending: list[ProductOnClient] = []
+		for request in requests:
+			if request.installationStatus != "installed" or depot_versions.get(request.productId) != (
+				request.productVersion,
+				request.packageVersion,
+			):
+				pending.append(request)
+				continue
+			logger.info("Pre-cache request of product '%s' is fulfilled, resetting it", request.productId)
+			try:
+				self.service_client.productOnClient_updateObjects(  # ty: ignore[missing-attribute]
+					[
+						ProductOnClient(
+							productId=request.productId,
+							productType="LocalbootProduct",
+							clientId=config.get("global", "host_id"),
+							cacheRequest="none",
+						)
+					]
+				)
+			except Exception as err:
+				logger.warning("Failed to reset the pre-cache request of product '%s': %s", request.productId, err)
+		return pending
+
+	def reset_fulfilled_cache_requests(self) -> None:
+		"""Reset the pre-cache requests of products that were installed, e.g. after an event processed product actions."""
+		try:
+			if not (state.get("smart_cache_active", False) and self.service_client.cache_attributes_available):
+				return
+			requests = self._get_pending_cache_requests()
+			if not requests:
+				return
+			product_on_depots = self.service_client.productOnDepot_getObjects(  # ty: ignore[missing-attribute]
+				depotId=config.get("depot_server", "master_depot_id"), productId=[request.productId for request in requests]
+			)
+			depot_versions = {pod.productId: (pod.productVersion, pod.packageVersion) for pod in product_on_depots}
+			pending_product_ids = {request.productId for request in self._reset_fulfilled_cache_requests(requests, depot_versions)}
+			self._set_known_pre_cache_product_ids(self._known_pre_cache_product_ids() & pending_product_ids)
+		except Exception as err:
+			logger.warning("Failed to reset fulfilled pre-cache requests: %s", err)
+
+	def _select_pre_cache_products(
+		self, include_product_ids: list[str], exclude_product_ids: list[str], product_on_depots: Iterable[ProductOnDepot]
+	) -> list[str]:
+		"""
+		Select the products with a pending pre-cache request that are to be cached in this run.
+
+		Fulfilled requests are reset and products that are not available on the master depot are reported as failed.
+		The products with a pending request are remembered, their cache entries are protected from trimming.
+		"""
+		if not self._pre_caching_enabled():
+			self._set_known_pre_cache_product_ids(())
+			return []
+
+		depot_versions = {pod.productId: (pod.productVersion, pod.packageVersion) for pod in product_on_depots}
+		requests = [
+			request for request in self._get_pending_cache_requests(include_product_ids) if request.productId not in exclude_product_ids
+		]
+		pending_product_ids = sorted(request.productId for request in self._reset_fulfilled_cache_requests(requests, depot_versions))
+
+		product_ids: list[str] = []
+		for product_id in pending_product_ids:
+			if product_id in depot_versions:
+				product_ids.append(product_id)
+				continue
+			logger.error(
+				"Pre-cache product '%s' not found on configured depot '%s'", product_id, config.get("depot_server", "master_depot_id")
+			)
+			self._setProductCacheState(product_id, "failure", "Product not found on configured depot.")
+
+		if "mshotfix" in product_ids:
+			mshotfix_package = self._get_mshotfix_package(depot_versions)
+			if mshotfix_package and mshotfix_package not in product_ids:
+				product_ids.append(mshotfix_package)
+				pending_product_ids.append(mshotfix_package)
+
+		self._set_known_pre_cache_product_ids(pending_product_ids)
+		return product_ids
+
+	def _cache_pre_cache_products(self, product_ids: list[str], needed_products: list[str]) -> None:
+		"""
+		Cache the pre-cache products.
+
+		A failure is reported for the product and does not affect the result of the run (PC-PRE-RUN-1).
+		"""
+		if not product_ids:
+			return
+		self._pre_caching = True
+		p_list = ", ".join(product_ids)
+		logger.notice("Pre-caching products: %s", p_list)
+		event_id = timeline.addEvent(
+			title="Pre-cache products", description=f"Pre-caching products: {p_list}", category="product_caching", durationEvent=True
+		)
+		try:
+			for product_id in product_ids:
+				try:
+					for attempt in Retry(CACHING_RETRY_CONFIG):
+						with attempt:
+							self._cacheProduct(product_id, needed_products)
+				except Exception as err:
+					logger.warning("Failed to pre-cache product '%s': %s", product_id, err)
+					try:
+						self._setProductCacheState(product_id, "failure", str(err))
+					except Exception as err2:
+						logger.exception(err2)
+		finally:
+			timeline.setEventEnd(event_id)
+
 	def _cacheProducts(self) -> None:
 		self._updateConfig()
 		self._working = True
+		self._pre_caching = False
+		# Requests that arrive from now on start another run
+		self._cache_products_requested = False
 		self._state["products_cached"] = False
 		self._state["products"] = {}
 		state.set("product_cache_service", self._state)
 		eventId = None
+		productIds: list[str] = []
+		pre_cache_product_ids: list[str] = []
 
 		try:
 			self._init_cache_status_reporting()
@@ -1267,7 +1446,6 @@ class ProductCacheService(threading.Thread):
 				config.get("cache_service", "exclude_product_group_ids"),
 			)
 
-			productIds = []
 			productOnClients = [
 				poc
 				for poc in self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
@@ -1287,16 +1465,20 @@ class ProductCacheService(threading.Thread):
 
 			productIds += add_products_from_setup_after_install(productIds, self.service_client)
 
-			if not productIds:
-				logger.notice("No product action request set => no products to cache")
-				self._reset_cache_status(self._action_product_ids)
-			else:
-				masterDepotId = config.get("depot_server", "master_depot_id")
-
+			masterDepotId = config.get("depot_server", "master_depot_id")
+			if productIds or self._pre_caching_enabled():
 				# Get all productOnDepots!
 				productOnDepots = self.service_client.productOnDepot_getObjects(depotId=masterDepotId)  # ty: ignore[missing-attribute]
 				productOnDepotIds = [productOnDepot.productId for productOnDepot in productOnDepots]
 				logger.debug("Product ids on depot %s: %s", masterDepotId, productOnDepotIds)
+				pre_cache_product_ids = self._select_pre_cache_products(includeProductIds, excludeProductIds, productOnDepots)
+			else:
+				self._set_known_pre_cache_product_ids(())
+
+			if not productIds:
+				logger.notice("No product action request set => no products to cache")
+				self._reset_cache_status({*self._action_product_ids, *self._known_pre_cache_product_ids()})
+			else:
 				errorProductIds = []
 				for productOnClient in productOnClients:
 					if productOnClient.productId not in productOnDepotIds:
@@ -1312,24 +1494,14 @@ class ProductCacheService(threading.Thread):
 					productIds.append(config.action_processor_name)
 
 				if "mshotfix" in productIds:
-					# Determine correct mshotfix package for the system
-					additional_mshotfix_package = get_mshotfix_package_name()
-					logger.info("Determined system specific mshotfix package: %s", additional_mshotfix_package)
-					if additional_mshotfix_package and additional_mshotfix_package in productOnDepotIds:
-						logger.debug("Releasepackage '%s' found on depot '%s'", additional_mshotfix_package, masterDepotId)
-						logger.info(
-							"Requested to cache product mshotfix => additionaly caching system specific mshotfix product: %s",
-							additional_mshotfix_package,
-						)
-						if additional_mshotfix_package not in productIds:
-							productIds.append(additional_mshotfix_package)
-					else:
-						logger.error("Did not find release-specific mshotfix package")
+					additional_mshotfix_package = self._get_mshotfix_package(productOnDepotIds)
+					if additional_mshotfix_package and additional_mshotfix_package not in productIds:
+						productIds.append(additional_mshotfix_package)
 
 				for errorProductId in errorProductIds:
 					logger.error("ProductId: '%s' will not be cached", errorProductId)
 				productIds = [productId for productId in productIds if productId not in errorProductIds]
-				self._reset_cache_status({*productIds, *self._action_product_ids})
+				self._reset_cache_status({*productIds, *self._action_product_ids, *self._known_pre_cache_product_ids()})
 
 				if not productIds:
 					logger.notice("No products left to cache.")
@@ -1343,16 +1515,9 @@ class ProductCacheService(threading.Thread):
 					)
 
 					self.last_errors = []
-					retry_config = RetryConfig(
-						on=(OpsiServiceError, OSError),
-						attempts=3,
-						timeout=36000,
-						wait_initial=10,
-						wait_max=30,
-					)
 					for productId in productIds:
 						try:
-							for attempt in Retry(retry_config):
+							for attempt in Retry(CACHING_RETRY_CONFIG):
 								with attempt:
 									self._cacheProduct(productId, productIds)
 						except Exception as err:
@@ -1397,7 +1562,14 @@ class ProductCacheService(threading.Thread):
 		if eventId:
 			timeline.setEventEnd(eventId)
 
-		self._working = False
+		try:
+			self._cache_pre_cache_products(
+				[product_id for product_id in pre_cache_product_ids if product_id not in productIds],
+				[*productIds, config.action_processor_name, *self._known_pre_cache_product_ids()],
+			)
+		finally:
+			self._pre_caching = False
+			self._working = False
 		if self._depot_source:
 			self._depot_source.close()
 			self._depot_source = None

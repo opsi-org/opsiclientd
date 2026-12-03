@@ -822,11 +822,15 @@ class FakeConfigService:
 		self.depot_path = depot_path
 		self.action_product_ids = action_product_ids
 		self.cache_attributes: dict[str, dict[str, Any]] = {}
+		# Pending pre-cache requests: installation status, product version and package version of the client
+		self.cache_requests: dict[str, tuple[str, str | None, str | None]] = {}
 		self.updates: list[ProductOnClient] = []
 
 	def productOnClient_updateObjects(self, productOnClients: list[ProductOnClient]) -> None:
 		for product_on_client in productOnClients:
 			self.updates.append(product_on_client)
+			if product_on_client.cacheRequest == "none":
+				self.cache_requests.pop(product_on_client.productId, None)
 			values = {
 				attribute: getattr(product_on_client, attribute)
 				for attribute in ("cacheStatus", "cacheVersion", "cacheInfo")
@@ -836,6 +840,19 @@ class FakeConfigService:
 				self.cache_attributes.setdefault(product_on_client.productId, {}).update(values)
 
 	def productOnClient_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[ProductOnClient]:
+		if "cacheRequest" in filter:
+			return [
+				ProductOnClient(
+					productId=product_id,
+					productType="LocalbootProduct",
+					clientId=CLIENT_ID,
+					cacheRequest="cache",
+					installationStatus=installation_status,
+					productVersion=product_version,
+					packageVersion=package_version,
+				)
+				for product_id, (installation_status, product_version, package_version) in sorted(self.cache_requests.items())
+			]
 		if "cacheStatus" in filter:
 			return [
 				ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=CLIENT_ID, **values)
@@ -851,7 +868,8 @@ class FakeConfigService:
 		return [
 			ProductOnDepot(depotId=DEPOT_ID, productType="LocalbootProduct", productId=path.name, productVersion="1.0", packageVersion="1")
 			for path in sorted(self.depot_path.iterdir())
-			if "productId" not in filter or path.name == filter["productId"]
+			if "productId" not in filter
+			or path.name in ([filter["productId"]] if isinstance(filter["productId"], str) else filter["productId"])
 		]
 
 	def product_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Product]:
@@ -1049,3 +1067,190 @@ def test_cache_status_deletion_is_not_reported_if_config_server_does_not_support
 
 	assert environment.config_service.updates == []
 	assert environment.config_service.cache_attributes == {}
+
+
+@pytest.fixture
+def pre_cache_environment(cache_status_environment: CacheStatusEnvironment) -> CacheStatusEnvironment:
+	State().set("smart_cache_active", True)
+	return cache_status_environment
+
+
+def cached_product_ids(environment: CacheStatusEnvironment) -> set[str]:
+	return {path.name for path in (environment.service._product_cache_dir).iterdir()}
+
+
+def test_pre_cache_products_are_cached_after_action_products(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	cached_order: list[str] = []
+	cache_product = ProductCacheService._cacheProduct
+
+	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
+		cached_order.append(product_id)
+		cache_product(self, product_id, needed_products)
+
+	with patch.object(ProductCacheService, "_cacheProduct", recording_cache_product):
+		environment.cache_products("prod1")
+
+	assert cached_order == ["prod1", "opsi-script", "prod2"]
+	assert environment.config_service.status("prod2") == ("cached", "1.0-1", "")
+	assert environment.service.getState()["products_cached"] is True
+	# The request stays pending until the product is installed, the client does not write other attributes
+	assert environment.config_service.cache_requests == {"prod2": ("not_installed", None, None)}
+	assert all(
+		poc.actionProgress is None and poc.actionResult is None and poc.cacheRequest is None for poc in environment.config_service.updates
+	)
+
+
+@pytest.mark.parametrize("problem", ["smart_cache_inactive", "attributes_not_supported"])
+def test_pre_cache_requests_are_ignored_if_not_supported(pre_cache_environment: CacheStatusEnvironment, problem: str) -> None:
+	environment = pre_cache_environment
+	if problem == "smart_cache_inactive":
+		State().set("smart_cache_active", False)
+	else:
+		environment.config_service.cache_attributes_available = False
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+
+	environment.cache_products("prod1")
+
+	assert cached_product_ids(environment) == {"prod1", "opsi-script"}
+	assert environment.config_service.cache_requests == {"prod2": ("not_installed", None, None)}
+	assert environment.service._known_pre_cache_product_ids() == set()
+
+
+def test_fulfilled_pre_cache_requests_are_reset_and_not_cached(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {
+		"prod1": ("installed", "1.0", "1"),
+		"prod2": ("installed", "0.9", "1"),
+		"prod3": ("not_installed", None, None),
+	}
+	environment.write_depot_product("prod3", b"prod3")
+
+	environment.cache_products()
+
+	assert cached_product_ids(environment) == {"prod2", "prod3"}
+	assert environment.config_service.cache_requests.keys() == {"prod2", "prod3"}
+	assert [poc.productId for poc in environment.config_service.updates if poc.cacheRequest == "none"] == ["prod1"]
+	assert environment.service._known_pre_cache_product_ids() == {"prod2", "prod3"}
+	# Without action products the result of the run does not change
+	assert environment.service.getState()["products_cached"] is False
+
+
+def test_pre_cache_request_of_product_missing_on_depot_fails_and_stays_pending(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"missing": ("not_installed", None, None), "prod2": ("not_installed", None, None)}
+
+	environment.cache_products("prod1")
+
+	status, _, info = environment.config_service.status("missing")
+	assert status == "failed"
+	assert info is not None
+	assert "not found" in info
+	assert environment.config_service.status("prod2")[0] == "cached"
+	assert environment.config_service.cache_requests.keys() == {"missing", "prod2"}
+	assert environment.service._known_pre_cache_product_ids() == {"missing", "prod2"}
+	assert environment.service.last_errors == []
+	assert environment.service.getState()["products_cached"] is True
+
+
+def test_pre_cache_failure_does_not_affect_action_products(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	synchronize = DepotToLocalDirectorySynchronizer.synchronize
+
+	def failing_synchronize(self: DepotToLocalDirectorySynchronizer, *args: Any, **kwargs: Any) -> None:
+		if self._productIds == ["prod2"]:
+			raise RuntimeError("download failed")
+		synchronize(self, *args, **kwargs)
+
+	with patch.object(DepotToLocalDirectorySynchronizer, "synchronize", failing_synchronize):
+		environment.cache_products("prod1")
+
+	assert environment.config_service.status("prod2")[0] == "failed"
+	assert environment.config_service.status("prod1")[0] == "cached"
+	assert environment.service.last_errors == []
+	assert environment.service.getState()["products_cached"] is True
+	assert environment.config_service.cache_requests.keys() == {"prod2"}
+
+
+def test_pre_cache_of_mshotfix_includes_package_of_the_system(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.write_depot_product("mshotfix", b"mshotfix")
+	environment.write_depot_product("mshotfix-win11", b"mshotfix-win11")
+	environment.config_service.cache_requests = {"mshotfix": ("not_installed", None, None)}
+
+	with patch("opsiclientd.nonfree.CacheService.get_mshotfix_package_name", return_value="mshotfix-win11"):
+		environment.cache_products()
+
+	assert cached_product_ids(environment) == {"mshotfix", "mshotfix-win11"}
+	assert environment.service._known_pre_cache_product_ids() == {"mshotfix", "mshotfix-win11"}
+
+
+def test_pre_caching_does_not_count_as_caching_action_products(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	service = environment.service
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	observed: list[tuple[bool, bool]] = []
+	cache_product = ProductCacheService._cacheProduct
+
+	def observing_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
+		observed.append((self.isWorking(), self.isCachingActionProducts()))
+		if product_id == "prod2":
+			# A request during pre-caching has to be handled with priority
+			self.cacheProducts()
+			observed.append((self.isWorking(), self.isCachingActionProducts()))
+		cache_product(self, product_id, needed_products)
+
+	with patch.object(ProductCacheService, "_cacheProduct", observing_cache_product):
+		environment.cache_products("prod1")
+
+	assert observed == [(True, True), (True, True), (True, False), (True, True)]
+	assert service.isWorking() is False
+	# The request made during the run is kept for the next run
+	assert service._cache_products_requested is True
+
+
+def test_pre_cache_entries_are_protected_from_trimming_and_deleted_last(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	service = environment.service
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	environment.cache_products("prod1")
+	assert cached_product_ids(environment) == {"opsi-script", "prod1", "prod2"}
+
+	service._product_cache_target_size = 0
+	service.trimProductCache(needed_products=["opsi-script"])
+
+	assert cached_product_ids(environment) == {"opsi-script", "prod2"}
+
+	# Space for an action product is taken from pre-cache entries only if nothing else can be deleted
+	environment.cache_products("prod1")
+	assert cached_product_ids(environment) == {"opsi-script", "prod1", "prod2"}
+	service._freeProductCacheSpace(needed_space=1, needed_products=[], strict=False)
+	assert "prod2" in cached_product_ids(environment)
+	service._freeProductCacheSpace(needed_space=1_000_000, needed_products=[], strict=False)
+	assert cached_product_ids(environment) == set()
+
+
+def test_reset_fulfilled_cache_requests_after_actions(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	service = environment.service
+	environment.config_service.cache_requests = {"prod1": ("not_installed", None, None), "prod2": ("not_installed", None, None)}
+	environment.cache_products()
+	assert service._known_pre_cache_product_ids() == {"prod1", "prod2"}
+
+	environment.config_service.cache_requests["prod1"] = ("installed", "1.0", "1")
+	service.reset_fulfilled_cache_requests()
+
+	assert environment.config_service.cache_requests.keys() == {"prod2"}
+	assert service._known_pre_cache_product_ids() == {"prod2"}
+
+
+def test_known_pre_cache_products_survive_restart(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	environment.cache_products()
+
+	restarted = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
+
+	assert restarted._known_pre_cache_product_ids() == {"prod2"}
