@@ -926,6 +926,7 @@ class Config:
 			"clientconfig.smart_cache",
 			"clientconfig.smart_cache.sync_completed_action",
 			"clientconfig.smart_cache.cache_products_on_startup",
+			"clientconfig.wan_vpn",
 			"opsiclientd.*",  # everything starting with opsiclientd.
 		]
 		config_states = {}
@@ -973,6 +974,8 @@ class Config:
 			# Is set here so that the configs can be overwritten
 			self.setSmartCacheActive(False)
 
+		wan_vpn = bool((config_states.get("clientconfig.wan_vpn") or [False])[0])
+
 		if config_states.get("clientconfig.smart_cache.sync_completed_action"):
 			val = config_states["clientconfig.smart_cache.sync_completed_action"][0]
 			if val in ("none", "process", "reboot"):
@@ -1002,9 +1005,9 @@ class Config:
 				changed = self.set("depot_server", "username", values[0])
 			elif config_id == "clientconfig.suspend_bitlocker_on_reboot":
 				changed = self.set("global", "suspend_bitlocker_on_reboot", values[0])
-			elif config_id.startswith("clientconfig.smart_cache"):
+			elif config_id == "clientconfig.wan_vpn" or config_id.startswith("clientconfig.smart_cache"):
 				logger.debug("Got config state from service: %r=%r", config_id, values)
-				continue  # skip smart_cache related configs as they are handled separately
+				continue  # skip wan_vpn and smart_cache related configs as they are handled separately
 			elif config_id.startswith("opsiclientd."):
 				try:
 					parts = config_id.lower().split(".")
@@ -1023,6 +1026,13 @@ class Config:
 				logger.info("Got config state from service: %r=%r (changed)", config_id, values)
 			else:
 				logger.debug("Got config state from service: %r=%r (unchanged)", config_id, values)
+
+		if wan_vpn and smart_cache is not True:
+			# clientconfig.wan_vpn takes precedence over the legacy event configs, which are used as fallback if it is not enabled
+			logger.info("WAN/VPN is enabled")
+			self.set("event_timer", "active", True)
+			for precondition in ("", "{user_logged_in}"):
+				self.set(f"event_gui_startup{precondition}", "active", False)
 
 		if smart_cache is True:
 			logger.info("SmartCache is enabled")

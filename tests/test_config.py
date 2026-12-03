@@ -121,6 +121,42 @@ def test_smart_cache_uses_clientconfig_service_state(tmp_path: Path, enabled: bo
 	assert "clientconfig.smart_cache" in service.configState_getValues.call_args.kwargs["config_ids"]
 
 
+@pytest.mark.parametrize(
+	"states, expected",
+	[
+		({"clientconfig.wan_vpn": [True]}, (True, False)),
+		# Legacy configs are used as fallback
+		(
+			{
+				"clientconfig.wan_vpn": [False],
+				"opsiclientd.event_timer.active": [True],
+				"opsiclientd.event_gui_startup.active": [False],
+				"opsiclientd.event_gui_startup{user_logged_in}.active": [False],
+			},
+			(True, False),
+		),
+		({"clientconfig.wan_vpn": [False]}, (False, True)),
+		({}, (False, True)),
+	],
+)
+def test_wan_vpn_clientconfig(tmp_path: Path, states: dict[str, list[bool]], expected: tuple[bool, bool]) -> None:
+	service = MagicMock()
+	service.configState_getValues.return_value = {"client.opsi.test": states}
+	state = State()
+	with (
+		patch.object(config, "_config", deepcopy(config._config)),
+		patch.object(state, "_state", {}),
+		patch.object(state, "_stateFile", None),
+	):
+		config.set("global", "host_id", "client.opsi.test")
+		config.set("global", "state_file", str(tmp_path / "state.json"))
+		config.set("event_timer", "active", False)
+		config.set("event_gui_startup{user_logged_in}", "active", True)
+		config.getFromService(service)
+		assert (config.get("event_timer", "active"), config.get("event_gui_startup{user_logged_in}", "active")) == expected
+	assert "clientconfig.wan_vpn" in service.configState_getValues.call_args.kwargs["config_ids"]
+
+
 def test_startup_reads_configured_state_file(tmp_path: Path) -> None:
 	class StopStartup(BaseException):
 		pass
