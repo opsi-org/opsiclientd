@@ -11,7 +11,7 @@ import pytest
 from opsi.opsi.package import create_package_content_file
 
 from opsiclientd.nonfree.depot_source import LocalDepotSource
-from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
+from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer, SynchronizationCancelled
 
 
 @pytest.fixture
@@ -105,3 +105,45 @@ def test_sync_all_products_of_depot(depot: Path, tmp_path: Path) -> None:
 	source = LocalDepotSource(depot)
 	DepotToLocalDirectorySynchronizer(sourceDepot=source, destinationDirectory=str(cache)).synchronize()
 	assert_synced(depot, cache)
+
+
+def test_sync_can_be_cancelled_while_downloading_and_resumes_later(depot: Path, tmp_path: Path) -> None:
+	cache = tmp_path / "cache"
+	big_file = cache / "product" / "sub" / "big.bin"
+
+	def should_cancel() -> bool:
+		# The first callback of the download of the file
+		return big_file.exists()
+
+	synchronizer = DepotToLocalDirectorySynchronizer(
+		sourceDepot=LocalDepotSource(depot), destinationDirectory=str(cache), productIds=["product"], should_cancel=should_cancel
+	)
+	with pytest.raises(SynchronizationCancelled):
+		synchronizer.synchronize()
+
+	partial_size = big_file.stat().st_size
+	assert 0 < partial_size < 100_000
+	with patch.object(LocalDepotSource, "download", autospec=True, side_effect=LocalDepotSource.download) as download:
+		sync(depot, cache)
+	assert_synced(depot, cache)
+	assert [call.args[1] for call in download.call_args_list if call.kwargs.get("start_byte") == partial_size] == ["product/sub/big.bin"]
+
+
+def test_sync_cancelled_while_completing_partial_file_keeps_the_file(depot: Path, tmp_path: Path) -> None:
+	cache = tmp_path / "cache"
+	sync(depot, cache)
+	big_file = cache / "product" / "sub" / "big.bin"
+	big_file.write_bytes(big_file.read_bytes()[:30_000])
+	end_part = big_file.with_name("big.bin.opsi_sync_endpart")
+
+	def should_cancel() -> bool:
+		return end_part.exists()
+
+	synchronizer = DepotToLocalDirectorySynchronizer(
+		sourceDepot=LocalDepotSource(depot), destinationDirectory=str(cache), productIds=["product"], should_cancel=should_cancel
+	)
+	with pytest.raises(SynchronizationCancelled):
+		synchronizer.synchronize()
+
+	# The file is not downloaded from the start
+	assert big_file.stat().st_size == 30_000

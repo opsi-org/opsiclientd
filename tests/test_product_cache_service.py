@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -1093,9 +1094,9 @@ def test_pre_cache_products_are_cached_after_action_products(pre_cache_environme
 	cached_order: list[str] = []
 	cache_product = ProductCacheService._cacheProduct
 
-	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
+	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str], **kwargs: Any) -> None:
 		cached_order.append(product_id)
-		cache_product(self, product_id, needed_products)
+		cache_product(self, product_id, needed_products, **kwargs)
 
 	with patch.object(ProductCacheService, "_cacheProduct", recording_cache_product):
 		environment.cache_products("prod1")
@@ -1195,28 +1196,86 @@ def test_pre_cache_of_mshotfix_includes_package_of_the_system(pre_cache_environm
 	assert environment.service._known_pre_cache_product_ids() == {"mshotfix", "mshotfix-win11"}
 
 
-def test_pre_caching_does_not_count_as_caching_action_products(pre_cache_environment: CacheStatusEnvironment) -> None:
+def test_request_during_pre_caching_interrupts_it_and_caches_action_products_first(pre_cache_environment: CacheStatusEnvironment) -> None:
 	environment = pre_cache_environment
 	service = environment.service
 	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	cached_order: list[str] = []
 	observed: list[tuple[bool, bool]] = []
 	cache_product = ProductCacheService._cacheProduct
 
-	def observing_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
-		observed.append((self.isWorking(), self.isCachingActionProducts()))
-		if product_id == "prod2":
-			# A request during pre-caching has to be handled with priority
+	def observing_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str], **kwargs: Any) -> None:
+		cached_order.append(product_id)
+		if product_id == "prod2" and not observed:
+			# Pre-caching is not caching of action products, a request during pre-caching is handled with priority
+			observed.append((self.isWorking(), self.isCachingActionProducts()))
 			self.cacheProducts()
 			observed.append((self.isWorking(), self.isCachingActionProducts()))
-		cache_product(self, product_id, needed_products)
+		cache_product(self, product_id, needed_products, **kwargs)
 
 	with patch.object(ProductCacheService, "_cacheProduct", observing_cache_product):
 		environment.cache_products("prod1")
 
-	assert observed == [(True, True), (True, True), (True, False), (True, True)]
+	assert observed == [(True, False), (True, True)]
+	# The run starts over with the action products, pre-caching is continued afterwards
+	assert cached_order == ["prod1", "opsi-script", "prod2", "prod1", "opsi-script", "prod2"]
+	assert environment.config_service.status("prod2")[0] == "cached"
 	assert service.isWorking() is False
-	# The request made during the run is kept for the next run
-	assert service._cache_products_requested is True
+	assert service._cache_products_requested is False
+
+
+def test_pre_caching_is_interrupted_if_cache_dir_is_needed_and_resumed(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	service = environment.service
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	cached_order: list[str] = []
+	cache_dir_access_finished = threading.Event()
+	cache_product = ProductCacheService._cacheProduct
+
+	def access_cache_dir() -> None:
+		with service._cache_dir_access():
+			pass
+		cache_dir_access_finished.set()
+
+	def observing_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str], **kwargs: Any) -> None:
+		cached_order.append(product_id)
+		if product_id != "prod2" or cached_order.count("prod2") > 1:
+			cache_product(self, product_id, needed_products, **kwargs)
+			return
+		# E.g. login scripts or trimming need the cache directory while the product is cached
+		with self._cache_dir_lock:
+			thread = threading.Thread(target=access_cache_dir)
+			thread.start()
+			while self._cache_dir_waiters == 0:
+				time.sleep(0.01)
+			cache_product(self, product_id, needed_products, **kwargs)
+		thread.join(timeout=10)
+
+	with patch.object(ProductCacheService, "_cacheProduct", observing_cache_product):
+		environment.cache_products("prod1")
+
+	assert cache_dir_access_finished.is_set()
+	# Action products are not cached again
+	assert cached_order == ["prod1", "opsi-script", "prod2", "prod2"]
+	assert environment.config_service.status("prod2")[0] == "cached"
+	assert service._cache_dir_waiters == 0
+
+
+def test_pre_caching_ends_if_service_is_stopped(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.cache_requests = {"prod2": ("not_installed", None, None)}
+	cache_product = ProductCacheService._cacheProduct
+
+	def stopping_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str], **kwargs: Any) -> None:
+		if product_id == "prod2":
+			self.stop()
+		cache_product(self, product_id, needed_products, **kwargs)
+
+	with patch.object(ProductCacheService, "_cacheProduct", stopping_cache_product):
+		environment.cache_products()
+
+	assert environment.config_service.status("prod2")[0] != "cached"
+	assert environment.service.isWorking() is False
 
 
 def test_pre_cache_entries_are_protected_from_trimming_and_deleted_last(pre_cache_environment: CacheStatusEnvironment) -> None:
@@ -1270,9 +1329,9 @@ def recorded_cached_products(environment: CacheStatusEnvironment) -> Iterator[li
 	cached_products: list[str] = []
 	cache_product = ProductCacheService._cacheProduct
 
-	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str]) -> None:
+	def recording_cache_product(self: ProductCacheService, product_id: str, needed_products: list[str], **kwargs: Any) -> None:
 		cached_products.append(product_id)
-		cache_product(self, product_id, needed_products)
+		cache_product(self, product_id, needed_products, **kwargs)
 
 	with patch.object(ProductCacheService, "_cacheProduct", recording_cache_product):
 		yield cached_products

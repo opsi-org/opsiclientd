@@ -45,7 +45,7 @@ from opsiclientd.nonfree.backend.rpc import CacheServiceRPC
 from opsiclientd.nonfree.backend.sqlite import SQLiteBackend, SQLiteObjectBackendModificationTracker
 from opsiclientd.nonfree.CacheBackend import ClientCacheBackend, add_products_from_setup_after_install
 from opsiclientd.nonfree.depot_source import DepotSource, LocalDepotSource, WebDAVDepotSource, open_cifs_depot_source
-from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer
+from opsiclientd.nonfree.DepotSync import DepotToLocalDirectorySynchronizer, SynchronizationCancelled
 from opsiclientd.OpsiService import PermanentServiceConnection, ServiceClient, get_service_client
 from opsiclientd.State import State
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_WINDOWS
@@ -824,6 +824,10 @@ class ProductCacheService(threading.Thread):
 		self._state: dict[str, Any] = {}
 		self._cache_dir_sizes: dict[str, int] = {}
 		self._cache_dir_lock = threading.RLock()
+		self._cache_dir_waiters = 0
+		self._cache_dir_waiters_lock = threading.Lock()
+		self._pre_cache_plan: tuple[list[str], list[str]] | None = None
+		self._pre_cache_interrupted = False
 		self.last_errors: list[Exception] = []
 
 		self._impersonation: NetworkImpersonation | None = None
@@ -890,8 +894,32 @@ class ProductCacheService(threading.Thread):
 			)
 			self._product_cache_target_size = self._product_cache_max_size
 
+	@contextmanager
+	def _cache_dir_access(self) -> Generator[None]:
+		"""
+		Take the lock of the cache directory.
+
+		If the lock is held by another thread, pre-caching is interrupted so that the lock becomes available soon (PC-PRE-PRIO-4).
+		"""
+		if not self._cache_dir_lock.acquire(blocking=False):
+			with self._cache_dir_waiters_lock:
+				self._cache_dir_waiters += 1
+			try:
+				self._cache_dir_lock.acquire()
+			finally:
+				with self._cache_dir_waiters_lock:
+					self._cache_dir_waiters -= 1
+		try:
+			yield
+		finally:
+			self._cache_dir_lock.release()
+
+	def _pre_caching_interrupted(self) -> bool:
+		"""Pre-caching has to end if a caching run is requested, the cache directory is needed or the service stops."""
+		return self._stopped or self._cache_products_requested or self._cache_dir_waiters > 0
+
 	def update_cache_dir_sizes(self, *, product_id: str | None = None, force: bool = False) -> None:
-		with self._cache_dir_lock:
+		with self._cache_dir_access():
 			if force:
 				if product_id:
 					self._cache_dir_sizes.pop(product_id, None)
@@ -907,7 +935,7 @@ class ProductCacheService(threading.Thread):
 
 	def get_cache_dir_size(self, product_id: str | None = None) -> int:
 		self.update_cache_dir_sizes()
-		with self._cache_dir_lock:
+		with self._cache_dir_access():
 			if product_id:
 				return self._cache_dir_sizes.get(product_id, 0)
 			return sum(self._cache_dir_sizes.values())
@@ -1062,7 +1090,7 @@ class ProductCacheService(threading.Thread):
 	def clear_cache(self) -> None:
 		timeline.addEvent(title="Clear product cache", description="Product cache deleted", category="product_caching")
 		if self._product_cache_dir.exists():
-			with self._cache_dir_lock:
+			with self._cache_dir_access():
 				for product_cache_dir in self._product_cache_dir.iterdir():
 					shutil.rmtree(product_cache_dir)
 				self._cache_dir_sizes = {}
@@ -1120,7 +1148,7 @@ class ProductCacheService(threading.Thread):
 
 	@contextmanager
 	def use_cached_login_products(self, products: list[Product]) -> Generator[None]:
-		with self._cache_dir_lock:
+		with self._cache_dir_access():
 			errors = []
 			for product in products:
 				metadata = self._cached_product_metadata(product.id)
@@ -1196,7 +1224,7 @@ class ProductCacheService(threading.Thread):
 		self.update_cache_dir_sizes()
 		cache_dir_size = self.get_cache_dir_size()
 
-		with self._cache_dir_lock:
+		with self._cache_dir_access():
 
 			@dataclass
 			class DeletableProduct:
@@ -1403,14 +1431,15 @@ class ProductCacheService(threading.Thread):
 		self._set_known_pre_cache_product_ids(pending_product_ids)
 		return product_ids
 
-	def _cache_pre_cache_products(self, product_ids: list[str], needed_products: list[str]) -> None:
+	def _cache_pre_cache_products(self, product_ids: list[str], needed_products: list[str]) -> bool:
 		"""
 		Cache the pre-cache products.
 
 		A failure is reported for the product and does not affect the result of the run (PC-PRE-RUN-1).
+		Returns True if pre-caching was interrupted (PC-PRE-PRIO-3, PC-PRE-PRIO-4).
 		"""
 		if not product_ids:
-			return
+			return False
 		self._pre_caching = True
 		p_list = ", ".join(product_ids)
 		logger.notice("Pre-caching products: %s", p_list)
@@ -1419,25 +1448,61 @@ class ProductCacheService(threading.Thread):
 		)
 		try:
 			for product_id in product_ids:
+				if self._pre_caching_interrupted():
+					return True
 				if self._pre_cache_product_is_current(product_id):
 					continue
 				try:
 					for attempt in Retry(CACHING_RETRY_CONFIG):
 						with attempt:
-							self._cacheProduct(product_id, needed_products)
+							self._cacheProduct(product_id, needed_products, pre_cache=True)
+				except SynchronizationCancelled:
+					logger.notice("Pre-caching interrupted")
+					return True
 				except Exception as err:
 					logger.warning("Failed to pre-cache product '%s': %s", product_id, err)
 					try:
 						self._setProductCacheState(product_id, "failure", str(err))
 					except Exception as err2:
 						logger.exception(err2)
+			return False
 		finally:
 			timeline.setEventEnd(event_id)
+			self._pre_caching = False
 
 	def _cacheProducts(self) -> None:
-		self._updateConfig()
+		"""
+		Run caching of the products.
+
+		If caching is requested while pre-caching is in progress, the run starts over with the action products and keeps
+		the transfer slot. If the cache directory is needed, pre-caching is resumed afterwards.
+		"""
 		self._working = True
+		try:
+			self._run_caching()
+			while not self._stopped:
+				if self._cache_products_requested:
+					logger.notice("Caching requested while pre-caching, caching action products first")
+					self._run_caching()
+				elif self._pre_cache_interrupted and self._pre_cache_plan:
+					logger.info("Resuming pre-caching")
+					self._pre_caching = True
+					self._stop_event.wait(1.0)
+					self._pre_cache_interrupted = self._cache_pre_cache_products(*self._pre_cache_plan)
+				else:
+					break
+		finally:
+			self._pre_caching = False
+			self._working = False
+			if self._depot_source:
+				self._depot_source.close()
+				self._depot_source = None
+
+	def _run_caching(self) -> None:
+		self._updateConfig()
 		self._pre_caching = False
+		self._pre_cache_plan = None
+		self._pre_cache_interrupted = False
 		# Requests that arrive from now on start another run
 		self._cache_products_requested = False
 		self._state["products_cached"] = False
@@ -1571,17 +1636,11 @@ class ProductCacheService(threading.Thread):
 		if eventId:
 			timeline.setEventEnd(eventId)
 
-		try:
-			self._cache_pre_cache_products(
-				[product_id for product_id in pre_cache_product_ids if product_id not in productIds],
-				[*productIds, config.action_processor_name, *self._known_pre_cache_product_ids()],
-			)
-		finally:
-			self._pre_caching = False
-			self._working = False
-		if self._depot_source:
-			self._depot_source.close()
-			self._depot_source = None
+		self._pre_cache_plan = (
+			[product_id for product_id in pre_cache_product_ids if product_id not in productIds],
+			[*productIds, config.action_processor_name, *self._known_pre_cache_product_ids()],
+		)
+		self._pre_cache_interrupted = self._cache_pre_cache_products(*self._pre_cache_plan)
 
 	def _init_cache_status_reporting(self) -> None:
 		"""
@@ -1808,11 +1867,11 @@ class ProductCacheService(threading.Thread):
 			product_cache_dir.rename(new_product_cache_dir)
 			self._cache_dir_sizes[new_product_id] = self._cache_dir_sizes.pop(product_id, 0)
 
-	def _cacheProduct(self, productId: str, neededProducts: list[str]) -> None:
+	def _cacheProduct(self, productId: str, neededProducts: list[str], *, pre_cache: bool = False) -> None:
 		with self._cache_dir_lock:
-			self._cacheProductLocked(productId, neededProducts)
+			self._cacheProductLocked(productId, neededProducts, pre_cache=pre_cache)
 
-	def _cacheProductLocked(self, productId: str, neededProducts: list[str]) -> None:
+	def _cacheProductLocked(self, productId: str, neededProducts: list[str], *, pre_cache: bool = False) -> None:
 		self._state["cached_products"].pop(productId, None)
 		if productId in self._state.get("products", {}):
 			self._state["products"][productId]["completed"] = None
@@ -1963,6 +2022,7 @@ class ProductCacheService(threading.Thread):
 				dynamicBandwidth=self._dynamic_andwidth,
 				continue_event=self._continue_event,
 				download_started=lambda: self._report_caching(productId, product_version),
+				should_cancel=self._pre_caching_interrupted if pre_cache else None,
 			)
 			productSynchronizer.synchronize(
 				productProgressObserver=self._product_progress_observer, overallProgressObserver=self._overall_progress_observer
@@ -1978,6 +2038,9 @@ class ProductCacheService(threading.Thread):
 			}
 			state.set("product_cache_service", self._state)
 			self.update_cache_dir_sizes(product_id=productId, force=True)
+		except SynchronizationCancelled as err:
+			logger.notice("Caching of product '%s' interrupted, downloaded files are kept", productId)
+			exception = err
 		except Exception as err:
 			logger.exception("Failed to cache product %s: %s", productId, err)
 			exception = err
