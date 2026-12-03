@@ -27,6 +27,10 @@ from opsiclientd.nonfree.depot_source import DepotSource
 logger = get_logger()
 
 
+class SynchronizationCancelled(Exception):
+	"""The synchronization was cancelled. Files that were downloaded so far are kept."""
+
+
 class DepotToLocalDirectorySynchronizer:
 	def __init__(
 		self,
@@ -37,9 +41,12 @@ class DepotToLocalDirectorySynchronizer:
 		dynamicBandwidth: bool = False,
 		continue_event: threading.Event | None = None,
 		download_started: Callable[[], None] | None = None,
+		should_cancel: Callable[[], bool] | None = None,
 	) -> None:
 		"""
 		download_started is called once, before the first file is downloaded. It is not called if all files are up to date.
+		should_cancel is checked before every file and while a file is downloaded.
+		If it returns True, the synchronization ends with SynchronizationCancelled.
 		"""
 		productIds = productIds or []
 		self._sourceDepot: DepotSource = sourceDepot
@@ -52,6 +59,19 @@ class DepotToLocalDirectorySynchronizer:
 		self._sourceDepot.set_bandwidth(max_bandwidth=maxBandwidth, dynamic=dynamicBandwidth)
 		self._continue_event = continue_event
 		self._download_started = download_started
+		self._should_cancel = should_cancel
+
+	def _check_cancelled(self) -> None:
+		if self._should_cancel and self._should_cancel():
+			raise SynchronizationCancelled()
+
+	def _on_progress(self, progress_subject: ProgressSubject | None) -> Callable[[int], None]:
+		def on_progress(received: int) -> None:
+			self._check_cancelled()
+			if progress_subject:
+				progress_subject.addToState(received)
+
+		return on_progress
 
 	def _synchronizeDirectories(self, source: str, destination: str, progressSubject: ProgressSubject | None = None) -> None:
 		source = to_string(source)
@@ -78,6 +98,7 @@ class DepotToLocalDirectorySynchronizer:
 		for item in self._sourceDepot.content(source):
 			if self._continue_event:
 				self._continue_event.wait()
+			self._check_cancelled()
 
 			source = to_string(source)
 			sourcePath = source + "/" + item.name
@@ -143,7 +164,13 @@ class DepotToLocalDirectorySynchronizer:
 						)
 						if os.path.exists(partialEndFile):
 							os.remove(partialEndFile)
-						self._sourceDepot.download(sourcePath, partialEndFile, start_byte=localSize, continue_event=self._continue_event)
+						self._sourceDepot.download(
+							sourcePath,
+							partialEndFile,
+							start_byte=localSize,
+							progress_callback=self._on_progress(None),
+							continue_event=self._continue_event,
+						)
 
 						with open(destinationPath, "ab") as f1, open(partialEndFile, "rb") as f2:
 							shutil.copyfileobj(f2, f1)
@@ -163,6 +190,7 @@ class DepotToLocalDirectorySynchronizer:
 								sourcePath,
 								partialStartFile,
 								end_byte=localSize - 1,
+								progress_callback=self._on_progress(None),
 								continue_event=self._continue_event,
 							)
 
@@ -177,6 +205,8 @@ class DepotToLocalDirectorySynchronizer:
 								logger.info("MD5sum of composed file differs after downloading start part")
 								raise RuntimeError("MD5sum differs")
 						composed = True
+					except SynchronizationCancelled:
+						raise
 					except Exception as err:
 						logger.warning(
 							"Error completing a partially downloaded file '%s': %s",
@@ -196,7 +226,7 @@ class DepotToLocalDirectorySynchronizer:
 					self._sourceDepot.download(
 						sourcePath,
 						destinationPath,
-						progress_callback=progressSubject.addToState if progressSubject else None,
+						progress_callback=self._on_progress(progressSubject),
 						continue_event=self._continue_event,
 					)
 
@@ -226,6 +256,7 @@ class DepotToLocalDirectorySynchronizer:
 			self._productId = product_id
 			if self._continue_event:
 				self._continue_event.wait()
+			self._check_cancelled()
 
 			productProgressSubject = ProgressSubject(
 				id="sync_product_" + self._productId,
