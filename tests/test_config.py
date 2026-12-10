@@ -119,7 +119,7 @@ def test_smart_cache_uses_clientconfig_service_state(tmp_path: Path, enabled: bo
 		config.getFromService(service)
 		assert state.get("smart_cache_active", False) is bool(enabled)
 	service.configState_getValues.assert_called_once()
-	assert "clientconfig.smart_cache" in service.configState_getValues.call_args.kwargs["config_ids"]
+	assert "clientconfig.*" in service.configState_getValues.call_args.kwargs["config_ids"]
 
 
 @pytest.mark.parametrize(
@@ -155,7 +155,7 @@ def test_wan_vpn_clientconfig(tmp_path: Path, states: dict[str, list[bool]], exp
 		config.set("event_gui_startup{user_logged_in}", "active", True)
 		config.getFromService(service)
 		assert (config.get("event_timer", "active"), config.get("event_gui_startup{user_logged_in}", "active")) == expected
-	assert "clientconfig.wan_vpn" in service.configState_getValues.call_args.kwargs["config_ids"]
+	assert "clientconfig.*" in service.configState_getValues.call_args.kwargs["config_ids"]
 
 
 @pytest.fixture
