@@ -208,6 +208,11 @@ class PermanentServiceConnection(threading.Thread, ServiceConnectionListener, Me
 			cls._instance = super().__new__(cls)
 		return cast(Self, cls._instance)
 
+	@classmethod
+	def reset_instance(cls) -> None:
+		# A thread can only be started once, a new instance is needed for restart
+		cls._instance = None
+
 	def __init__(self, opsiclientd: Opsiclientd | None = None) -> None:
 		if opsiclientd and not self.opsiclientd:
 			self.opsiclientd = opsiclientd

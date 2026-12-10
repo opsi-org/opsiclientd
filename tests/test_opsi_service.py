@@ -113,3 +113,25 @@ def test_download_from_depot_does_not_retry_non_network_errors(tmp_path: Path, m
 	with pytest.raises(OpsiServiceVerificationError):
 		OpsiService.download_from_depot("opsi-client-agent", tmp_path)
 	assert calls == 1
+
+
+def test_permanent_service_connection_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+	from opsiclientd.Opsiclientd import Opsiclientd
+
+	monkeypatch.setattr(OpsiService, "get_service_client", lambda *args, **kwargs: SimpleNamespace(register_connection_listener=lambda _: None))
+	monkeypatch.setattr(OpsiService.PermanentServiceConnection, "start", lambda self: setattr(self, "running", True))
+	monkeypatch.setattr(OpsiService.PermanentServiceConnection, "stop", lambda self: setattr(self, "running", False))
+	monkeypatch.setattr("opsiclientd.Opsiclientd.time.sleep", lambda _: None)
+
+	opsiclientd = Opsiclientd.__new__(Opsiclientd)
+	opsiclientd._permanent_service_connection = None
+	OpsiService.PermanentServiceConnection.reset_instance()
+	try:
+		opsiclientd.start_permanent_service_connection()
+		first = opsiclientd._permanent_service_connection
+		opsiclientd.stop_permanent_service_connection()
+		opsiclientd.start_permanent_service_connection()
+		assert opsiclientd._permanent_service_connection is not first
+		assert OpsiService.PermanentServiceConnection() is opsiclientd._permanent_service_connection
+	finally:
+		OpsiService.PermanentServiceConnection.reset_instance()

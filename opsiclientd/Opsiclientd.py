@@ -215,6 +215,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			return
 
 		logger.notice("Starting permanent service connection")
+		PermanentServiceConnection.reset_instance()
 		self._permanent_service_connection = PermanentServiceConnection(self)
 		self._permanent_service_connection.start()
 
