@@ -277,7 +277,7 @@ class Opsiclientd(EventListener, threading.Thread):
 					if RUNNING_ON_LINUX:
 						search = "**/opsiclientd_linux_*.tar.gz"
 					elif RUNNING_ON_DARWIN:
-						search = "**/opsiclientd_darwin_*.tar.gz"
+						search = "**/opsiclientd_macos_*.tar.gz"
 					opsiclientd_archives = list((package_destination / "CLIENT_DATA").glob(search))
 					logger.info("Found the following opsiclient archives in opsi package: %s", opsiclientd_archives)
 					if not opsiclientd_archives:

@@ -62,7 +62,7 @@ pyinstaller:
       - opsiclientd-windows.manifest
       ## Without --noconsole opsiclientd_rpc and action_processor_starter are opening console windows
       #- --noconsole
-    darwin:
+    macos:
       - --exclude-module
       - tkinter
   scripts:
@@ -85,8 +85,8 @@ pyinstaller:
     linux:
       - mv dist/opsiclientd/_internal/opsiclientd_data dist/opsiclientd/
       - chmod -R g-w,o-w dist/opsiclientd
-      - rm dist/opsiclientd/_internal/libpam.so*  # remove libpam.so* files so pam find_library falls back to system libpam
-    darwin:
+      - rm dist/opsiclientd/_internal/libpam.so* # remove libpam.so* files so pam find_library falls back to system libpam
+    macos:
       - mv dist/opsiclientd/_internal/opsiclientd_data dist/opsiclientd/
       - chmod -R g-w,o-w dist/opsiclientd
     windows:
