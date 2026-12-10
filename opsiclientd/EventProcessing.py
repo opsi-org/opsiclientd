@@ -65,6 +65,7 @@ logger = get_logger()
 config = Config()
 state = State()
 timeline = Timeline()
+CACHE_SERVICE_URL = "https://127.0.0.1:4441/rpc"
 
 
 @dataclass
@@ -278,6 +279,9 @@ class EventProcessingThread(threading.Thread):
 			):
 				self.opsiclientd.stop_permanent_service_connection()
 				self.opsiclientd.start_permanent_service_connection()
+				if self.event.eventConfig.useCachedConfig:
+					# The restart dropped the temporary client for the local cache service
+					self.permanent_service_connection.set_temporary_service_url(CACHE_SERVICE_URL)
 
 		except Exception as err:
 			logger.error("Failed to get config from service: %s", err)
@@ -2025,7 +2029,7 @@ class EventProcessingThread(threading.Thread):
 					if self.event.eventConfig.useCachedConfig:
 						if self.opsiclientd.getCacheService().configCacheCompleted():
 							logger.notice("Event '%s' uses cached config and config caching is done", self.event.eventConfig.getId())
-							self.permanent_service_connection.set_temporary_service_url("https://127.0.0.1:4441/rpc")
+							self.permanent_service_connection.set_temporary_service_url(CACHE_SERVICE_URL)
 						else:
 							raise RuntimeError(
 								f"Event '{self.event.eventConfig.getId()}' uses cached config but config caching is not done"

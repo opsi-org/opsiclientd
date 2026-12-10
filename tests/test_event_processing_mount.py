@@ -259,3 +259,26 @@ def test_update_action_processor_uses_configured_architecture(tmp_path: Path, ex
 		thread.updateActionProcessor()
 	remote_dir = thread.updateActionProcessorUnified.call_args.args[0]
 	assert remote_dir == str(cache_dir / "opsi-script" / "windows" / expected)
+
+
+def test_get_config_from_service_keeps_cache_service_after_connection_restart() -> None:
+	thread = event_processing_thread()
+	thread.opsiclientd = MagicMock()
+	thread.event = MagicMock()
+	thread.event.eventConfig.useCachedConfig = True
+	permanent_connection = MagicMock()
+
+	with ExitStack() as stack:
+		stack.enter_context(patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=MagicMock()))
+		stack.enter_context(
+			patch.object(EventProcessingThread, "permanent_service_connection", new_callable=PropertyMock, return_value=permanent_connection)
+		)
+		stack.enter_context(patch.object(event_processing.config, "get", side_effect=["https://old", False, "https://old", True]))
+		stack.enter_context(patch.object(event_processing.config, "getFromService"))
+		stack.enter_context(patch.object(event_processing.config, "updateConfigFile"))
+		stack.enter_context(patch.object(event_processing, "reconfigureEventGenerators"))
+		thread.getConfigFromService()
+
+	thread.opsiclientd.stop_permanent_service_connection.assert_called_once_with()
+	thread.opsiclientd.start_permanent_service_connection.assert_called_once_with()
+	permanent_connection.set_temporary_service_url.assert_called_once_with(event_processing.CACHE_SERVICE_URL)
