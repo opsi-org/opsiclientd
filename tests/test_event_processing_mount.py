@@ -3,6 +3,7 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+import os
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -249,7 +250,11 @@ def test_update_action_processor_uses_configured_architecture(tmp_path: Path, ex
 		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service_client),
 		patch.object(event_processing.config, "get", side_effect=lambda section, option: options[(section, option)]),
 		patch.object(type(event_processing.config), "action_processor_architecture", new_callable=PropertyMock, return_value="x64"),
-		patch.object(event_processing.config, "get_action_processor_remote_dir", side_effect=lambda arch: f"opsi-script/windows/{arch}"),
+		patch.object(
+			event_processing.config,
+			"get_action_processor_remote_dir",
+			side_effect=lambda arch: os.path.join("opsi-script", "windows", arch),
+		),
 	):
 		thread.updateActionProcessor()
 	remote_dir = thread.updateActionProcessorUnified.call_args.args[0]
