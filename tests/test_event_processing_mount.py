@@ -221,3 +221,36 @@ def test_non_smart_login_keeps_existing_depot_flow(use_cached_products: bool) ->
 		assert "use_product_cache" not in select_depot.call_args.kwargs
 		thread.mountDepotShare.assert_called_once()
 		thread.opsiclientd.runCommandInSession.assert_called_once()
+
+
+@pytest.mark.parametrize("existing_dirs, expected", [(("x86", "x64"), "x64"), (("x86",), "x86")])
+def test_update_action_processor_uses_configured_architecture(tmp_path: Path, existing_dirs: tuple[str, ...], expected: str) -> None:
+	cache_dir = tmp_path / "cache"
+	for architecture in existing_dirs:
+		(cache_dir / "opsi-script" / "windows" / architecture).mkdir(parents=True)
+	options = {
+		("depot_server", "url"): "https://localhost/depot",
+		("depot_server", "depot_id"): "depot.test.invalid",
+		("action_processor", "remote_common_dir"): "common",
+		("action_processor", "filename"): "opsi-script.exe",
+		("action_processor", "local_dir"): str(tmp_path / "opsi-script"),
+		("global", "host_id"): "client.test.invalid",
+	}
+	thread = event_processing_thread()
+	thread.isLoginEvent = False
+	thread.event = MagicMock()
+	thread.opsiclientd = MagicMock()
+	thread.opsiclientd.getCacheService.return_value.getProductCacheDir.return_value = str(cache_dir)
+	thread.updateActionProcessorUnified = MagicMock()
+	thread.setActionProcessorInfo = MagicMock()
+	service_client = MagicMock()
+	service_client.productOnDepot_getIdents.return_value = []
+	with (
+		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service_client),
+		patch.object(event_processing.config, "get", side_effect=lambda section, option: options[(section, option)]),
+		patch.object(type(event_processing.config), "action_processor_architecture", new_callable=PropertyMock, return_value="x64"),
+		patch.object(event_processing.config, "get_action_processor_remote_dir", side_effect=lambda arch: f"opsi-script/windows/{arch}"),
+	):
+		thread.updateActionProcessor()
+	remote_dir = thread.updateActionProcessorUnified.call_args.args[0]
+	assert remote_dir == str(cache_dir / "opsi-script" / "windows" / expected)

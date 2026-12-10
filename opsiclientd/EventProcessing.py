@@ -35,7 +35,7 @@ from opsi.system.network import mount_network_share, unmount_network_share
 from opsi.system.session import lock_session, logoff_session
 
 from opsiclientd import __version__
-from opsiclientd.Config import Config
+from opsiclientd.Config import DEFAULT_OPSI_SCRIPT_ARCHITECTURE, Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEvent
 from opsiclientd.Events.Utilities.Generators import reconfigureEventGenerators
 from opsiclientd.Exceptions import CanceledByUserError, ConfigurationError
@@ -48,6 +48,7 @@ from opsiclientd.State import State
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
 from opsiclientd.Timeline import Timeline
 from opsiclientd.utils import (
+	get_architecture_from_dos_binary,
 	get_include_exclude_product_ids,
 	get_version_from_dos_binary,
 	get_version_from_elf_binary,
@@ -361,6 +362,14 @@ class EventProcessingThread(threading.Thread):
 			logger.error(err)
 
 		logger.notice("Action processor name '%s', version '%s'", name, version)
+		if RUNNING_ON_WINDOWS:
+			try:
+				architecture = get_architecture_from_dos_binary(action_processor_local_file)
+			except OSError as err:
+				logger.debug("Failed to get architecture of '%s': %s", action_processor_local_file, err)
+				architecture = None
+			if architecture:
+				version = f"{version} ({architecture})"
 		self._actionProcessorInfoSubject.setMessage(f"{name} {version}")
 
 	def mountDepotShare(self) -> None:
@@ -496,16 +505,25 @@ class EventProcessingThread(threading.Thread):
 			assert self.opsiclientd
 			assert self.service_client
 			url = urlparse(config.get("depot_server", "url"))
-			actionProcessorRemoteDir = None
 			actionProcessorCommonDir = None
-			if url.hostname.lower() in ("127.0.0.1", "localhost", "::1"):
-				dirname = config.get("action_processor", "remote_dir")
+			from_cache = url.hostname.lower() in ("127.0.0.1", "localhost", "::1")
+			depot_drive = "" if from_cache else config.getDepotDrive()
+			if not from_cache and RUNNING_ON_WINDOWS:
+				depot_drive += os.sep
+
+			def get_remote_dir(architecture: str) -> str:
+				dirname = config.get_action_processor_remote_dir(architecture)
+				if not from_cache:
+					return os.path.join(depot_drive, dirname)
 				dirname.lstrip(os.sep)
 				dirname.lstrip("install" + os.sep)
 				dirname.lstrip(os.sep)
 				if self.isLoginEvent and state.get("smart_cache_active", False):
 					dirname = dirname.replace("\\", "/").lstrip("/").removeprefix("install/")
-				actionProcessorRemoteDir = os.path.join(self.opsiclientd.getCacheService().getProductCacheDir(), dirname)
+				assert self.opsiclientd
+				return os.path.join(self.opsiclientd.getCacheService().getProductCacheDir(), dirname)
+
+			if from_cache:
 				commonname = config.get("action_processor", "remote_common_dir")
 				commonname.lstrip(os.sep)
 				commonname.lstrip("install" + os.sep)
@@ -513,22 +531,29 @@ class EventProcessingThread(threading.Thread):
 				if self.isLoginEvent and state.get("smart_cache_active", False):
 					commonname = commonname.replace("\\", "/").lstrip("/").removeprefix("install/")
 				actionProcessorCommonDir = os.path.join(self.opsiclientd.getCacheService().getProductCacheDir(), commonname)
-				logger.notice(
-					"Updating action processor from local cache '%s' (common dir '%s')", actionProcessorRemoteDir, actionProcessorCommonDir
-				)
 			else:
-				dd = config.getDepotDrive()
-				if RUNNING_ON_WINDOWS:
-					dd += os.sep
-				dirname = config.get("action_processor", "remote_dir")
-				dirname.lstrip(os.sep)
-				actionProcessorRemoteDir = os.path.join(dd, dirname)
 				commonname = config.get("action_processor", "remote_common_dir")
 				commonname.lstrip(os.sep)
-				actionProcessorCommonDir = os.path.join(dd, commonname)
-				logger.notice(
-					"Updating action processor from depot dir '%s' (common dir '%s')", actionProcessorRemoteDir, actionProcessorCommonDir
+				actionProcessorCommonDir = os.path.join(depot_drive, commonname)
+
+			architecture = config.action_processor_architecture
+			actionProcessorRemoteDir = get_remote_dir(architecture)
+			if architecture != DEFAULT_OPSI_SCRIPT_ARCHITECTURE and not os.path.isdir(actionProcessorRemoteDir):
+				logger.warning(
+					"Directory '%s' of opsi-script %s not found, falling back to %s",
+					actionProcessorRemoteDir,
+					architecture,
+					DEFAULT_OPSI_SCRIPT_ARCHITECTURE,
 				)
+				architecture = DEFAULT_OPSI_SCRIPT_ARCHITECTURE
+				actionProcessorRemoteDir = get_remote_dir(architecture)
+			logger.notice(
+				"Updating action processor (%s) from %s '%s' (common dir '%s')",
+				architecture,
+				"local cache" if from_cache else "depot dir",
+				actionProcessorRemoteDir,
+				actionProcessorCommonDir,
+			)
 
 			actionProcessorFilename = config.get("action_processor", "filename")
 			actionProcessorLocalDir = config.get("action_processor", "local_dir")

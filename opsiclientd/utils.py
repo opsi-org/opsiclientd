@@ -132,6 +132,22 @@ def get_version_from_dos_binary(filename: str | Path) -> str:
 	raise ValueError(f"No version information embedded in '{filename}'")
 
 
+def get_architecture_from_dos_binary(filename: str | Path) -> str | None:
+	"""Returns "x86", "x64" or "arm64" from the PE header of a Windows binary, None if unknown."""
+	machines = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
+	with open(filename, "rb") as file:
+		header = file.read(64)
+		if len(header) < 64 or header[:2] != b"MZ":
+			return None
+		(pe_offset,) = struct.unpack_from("<I", header, 0x3C)
+		file.seek(pe_offset)
+		pe_header = file.read(6)
+	if len(pe_header) < 6 or pe_header[:4] != b"PE\0\0":
+		return None
+	(machine,) = struct.unpack_from("<H", pe_header, 4)
+	return machines.get(machine)
+
+
 def log_network_status() -> None:
 	status_string = ""
 	for interface in get_network_info().interfaces:

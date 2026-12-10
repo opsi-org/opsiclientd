@@ -3,6 +3,7 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -93,3 +94,19 @@ def test_get_available_drive_letter_not_windows(monkeypatch: pytest.MonkeyPatch)
 	monkeypatch.setattr(utils, "RUNNING_ON_WINDOWS", False)
 	with pytest.raises(RuntimeError):
 		utils.get_available_drive_letter()
+
+
+@pytest.mark.parametrize("machine, expected", [(0x014C, "x86"), (0x8664, "x64"), (0xAA64, "arm64"), (0x1234, None)])
+def test_get_architecture_from_dos_binary(tmp_path: Path, machine: int, expected: str | None) -> None:
+	header = bytearray(64)
+	header[:2] = b"MZ"
+	header[0x3C:0x40] = (64).to_bytes(4, "little")
+	binary = tmp_path / "opsi-script.exe"
+	binary.write_bytes(bytes(header) + b"PE\0\0" + machine.to_bytes(2, "little"))
+	assert utils.get_architecture_from_dos_binary(binary) == expected
+
+
+def test_get_architecture_from_dos_binary_no_pe(tmp_path: Path) -> None:
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(b"\x7fELF" + bytes(100))
+	assert utils.get_architecture_from_dos_binary(binary) is None
