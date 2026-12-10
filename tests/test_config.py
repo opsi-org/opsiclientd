@@ -198,6 +198,7 @@ def test_opsi_script_architecture_depends_on_windows_architecture(windows_config
 	"remote_dir, architecture, expected",
 	[
 		("opsi-script\\windows\\x86", "x64", "opsi-script\\windows\\x64"),
+		("opsi-script\\\\windows\\\\x86", "x64", "opsi-script\\\\windows\\\\x64"),
 		("opsi-script/windows/x64/", "x86", "opsi-script/windows/x86/"),
 		("opsi-script\\Windows\\X86", "x64", "opsi-script\\Windows\\x64"),
 		("opsi-script\\custom\\x86", "x64", "opsi-script\\custom\\x86"),

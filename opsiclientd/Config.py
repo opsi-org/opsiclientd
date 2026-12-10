@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 OPSI_SCRIPT_ARCHITECTURES = ("x86", "x64")
 DEFAULT_OPSI_SCRIPT_ARCHITECTURE = "x86"
-OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX = re.compile(r"(windows[\\/])(?:x86|x64)(?=[\\/]*$)", re.IGNORECASE)
+OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX = re.compile(r"(windows[\\/]+)(?:x86|x64)(?=[\\/]*$)", re.IGNORECASE)
 
 # It is possible to set multiple certificates as UIB_OPSI_CA
 UIB_OPSI_CA = """-----BEGIN CERTIFICATE-----
