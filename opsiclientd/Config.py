@@ -238,7 +238,7 @@ class Config:
 				"connection_timeout": 10,
 				"user_cancelable_after": 0,
 				"sync_time_from_service": False,
-				"permanent_connection": True,
+				"permanent_connection": False,
 				"reconnect_wait_min": 5,
 				"reconnect_wait_max": 120,
 			},
@@ -957,17 +957,9 @@ class Config:
 			raise RuntimeError("Config service is undefined")
 
 		config_ids = [
-			"clientconfig.configserver.url",
-			"clientconfig.depot.drive",
-			"clientconfig.depot.id",
-			"clientconfig.depot.user",
-			"clientconfig.suspend_bitlocker_on_reboot",
-			"clientconfig.smart_cache",
-			"clientconfig.smart_cache.sync_completed_action",
-			"clientconfig.smart_cache.cache_products_on_startup",
-			"clientconfig.wan_vpn",
+			"clientconfig.*",  # everything starting with clientconfig
+			"opsiclientd.*",  # everything starting with opsiclientd
 			"opsi-script.windows_architecture",
-			"opsiclientd.*",  # everything starting with opsiclientd.
 		]
 		config_states = {}
 		use_get_objects = True
