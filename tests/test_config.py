@@ -194,6 +194,14 @@ def test_opsi_script_architecture_auto(opsi_script_config: Config, name: str, ma
 		assert opsi_script_config.default_action_processor_architecture == expected
 
 
+def test_opsi_script_architecture_arm64_under_rosetta(opsi_script_config: Config) -> None:
+	opsi_script_config._config["action_processor"]["architecture"] = "arm64"
+	with system("macos", "x86_64"), patch.object(Config, "_running_on_apple_silicon", return_value=True):
+		assert opsi_script_config.action_processor_architecture == "arm64"
+	with system("macos", "x86_64"), patch.object(Config, "_running_on_apple_silicon", return_value=False):
+		assert opsi_script_config.action_processor_architecture == "x64"
+
+
 @pytest.mark.parametrize(
 	"value, expected",
 	[("x64", "x64"), (" X64 ", "x64"), ("X86", "x86"), ("ARM64", "arm64"), ("auto", "auto"), ("arm", "auto"), ("32", "auto")],

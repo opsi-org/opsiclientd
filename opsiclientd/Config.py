@@ -24,6 +24,7 @@ from opsi.logging import LOG_NOTICE, get_logger, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
 from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
+from opsi.process import run_command
 from opsi.system.network import get_fqdn, get_network_info
 
 from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING_ON_MACOS, RUNNING_ON_WINDOWS
@@ -469,9 +470,19 @@ class Config:
 		return "x86" if RUNNING_ON_WINDOWS else "x64"
 
 	@staticmethod
-	def _supported_action_processor_architectures() -> tuple[str, ...]:
+	def _running_on_apple_silicon() -> bool:
+		"""True on Apple Silicon hardware, even if this process is translated by Rosetta (platform.machine() is x86_64 then)."""
+		try:
+			proc = run_command(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"], timeout=5, success_exit_codes=None)
+			return proc.get_stdout_text().strip() == "1"
+		except Exception as err:
+			logger.debug("Failed to detect Apple Silicon: %s", err)
+			return False
+
+	@classmethod
+	def _supported_action_processor_architectures(cls) -> tuple[str, ...]:
 		machine = platform.machine().lower()
-		arm = machine in ("arm64", "aarch64")
+		arm = machine in ("arm64", "aarch64") or (RUNNING_ON_MACOS and cls._running_on_apple_silicon())
 		if RUNNING_ON_WINDOWS:
 			return ("x86", "x64") if arm or machine in ("amd64", "x86_64") else ("x86",)
 		return ("x64", "arm64") if arm else ("x64",)
