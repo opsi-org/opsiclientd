@@ -12,7 +12,7 @@ import logging
 import shutil
 import socket
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from ipaddress import ip_address
@@ -167,7 +167,7 @@ def opsi_script_config() -> Iterator[Config]:
 
 
 @contextmanager
-def system(name: str, machine: str) -> Iterator[None]:
+def system(name: str, machine: str) -> Generator[None]:
 	with (
 		patch("opsiclientd.Config.RUNNING_ON_WINDOWS", name == "windows"),
 		patch("opsiclientd.Config.RUNNING_ON_LINUX", name == "linux"),
