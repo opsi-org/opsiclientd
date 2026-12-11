@@ -33,9 +33,9 @@ if TYPE_CHECKING:
 
 	from opsiclientd.Events.Basic import Event
 
-OPSI_SCRIPT_ARCHITECTURES = ("x86", "x64")
-DEFAULT_OPSI_SCRIPT_ARCHITECTURE = "x86"
-OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX = re.compile(r"(windows[\\/]+)(?:x86|x64)(?=[\\/]*$)", re.IGNORECASE)
+OPSI_SCRIPT_ARCHITECTURES = ("auto", "x86", "x64", "arm64")
+# The architecture segment of a path like opsi-script/windows/x86 or opsi-script/macos/x64/opsi-script.app
+OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX = re.compile(r"((?:^|[\\/])(?:windows|linux|macos)[\\/]+)(?:x86|x64|arm64)(?=[\\/]|$)", re.IGNORECASE)
 
 # It is possible to set multiple certificates as UIB_OPSI_CA
 UIB_OPSI_CA = """-----BEGIN CERTIFICATE-----
@@ -294,6 +294,7 @@ class Config:
 				"remote_common_dir": "",
 				"filename": "",
 				"command": "",
+				"architecture": "auto",
 			},
 		}
 
@@ -388,9 +389,6 @@ class Config:
 			if key in defaultToApply:
 				self._config[key].update(defaultToApply[key])
 
-		if RUNNING_ON_WINDOWS:
-			self._config["action_processor"]["windows_architecture"] = DEFAULT_OPSI_SCRIPT_ARCHITECTURE
-
 		if sys.platform == "win32":
 			from opsiclientd.utils import get_program_files_dir
 
@@ -466,25 +464,43 @@ class Config:
 		return "opsi-script"
 
 	@property
+	def default_action_processor_architecture(self) -> str:
+		"""Architecture of opsi-script that "auto" is resolved to."""
+		return "x86" if RUNNING_ON_WINDOWS else "x64"
+
+	@staticmethod
+	def _supported_action_processor_architectures() -> tuple[str, ...]:
+		machine = platform.machine().lower()
+		arm = machine in ("arm64", "aarch64")
+		if RUNNING_ON_WINDOWS:
+			return ("x86", "x64") if arm or machine in ("amd64", "x86_64") else ("x86",)
+		return ("x64", "arm64") if arm else ("x64",)
+
+	@property
 	def action_processor_architecture(self) -> str:
-		"""Architecture of opsi-script to use on Windows: "x86" or "x64"."""
-		if not RUNNING_ON_WINDOWS:
-			return DEFAULT_OPSI_SCRIPT_ARCHITECTURE
-		architecture = self._config["action_processor"].get("windows_architecture", DEFAULT_OPSI_SCRIPT_ARCHITECTURE)
-		if architecture == "x64" and platform.machine().lower() not in ("amd64", "x86_64", "arm64", "aarch64"):
-			logger.warning("Architecture x64 of opsi-script is not supported on this system (%s), using x86", platform.machine())
-			return DEFAULT_OPSI_SCRIPT_ARCHITECTURE
-		return architecture
+		"""
+		Architecture of opsi-script to use: "x86", "x64" or "arm64".
+		"auto" and architectures that are not supported by the system are resolved to the default architecture of the system.
+		"""
+		requested = self._config["action_processor"].get("architecture", "auto")
+		default = self.default_action_processor_architecture
+		if requested == "auto":
+			return default
+		if requested not in self._supported_action_processor_architectures():
+			logger.warning(
+				"Architecture %s of opsi-script is not supported on this system (%s), using %s", requested, platform.machine(), default
+			)
+			return default
+		return requested
 
 	def get_action_processor_remote_dir(self, architecture: str | None = None) -> str:
 		"""
 		Returns action_processor.remote_dir for the architecture of opsi-script.
-		Only a trailing "windows\\x86" or "windows\\x64" is replaced, other paths are returned unchanged.
+		Only the architecture directory that follows "windows", "linux" or "macos" is replaced,
+		other paths are returned unchanged.
 		"""
 		remote_dir = self.get("action_processor", "remote_dir")
-		if not RUNNING_ON_WINDOWS:
-			return remote_dir
-		return OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX.sub(rf"\g<1>{architecture or self.action_processor_architecture}", remote_dir)
+		return OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX.sub(rf"\g<1>{architecture or self.action_processor_architecture}", remote_dir, count=1)
 
 	def set(self, section: str, option: str, value: Any) -> bool:
 		"""
@@ -545,16 +561,14 @@ class Config:
 			arch = "64" if "64" in platform.architecture()[0] else "32"
 			value = str(value).replace("%arch%", arch)
 
-		if section == "action_processor" and option == "windows_architecture":
+		if section == "action_processor" and option == "architecture":
 			value = str(value).strip().lower()
 			if value not in OPSI_SCRIPT_ARCHITECTURES:
 				logger.error(
-					"Invalid opsi-script architecture %r, valid values are %s, using %s",
-					value,
-					", ".join(OPSI_SCRIPT_ARCHITECTURES),
-					DEFAULT_OPSI_SCRIPT_ARCHITECTURE,
+					"Invalid opsi-script architecture %r, valid values are %s, using auto", value, ", ".join(OPSI_SCRIPT_ARCHITECTURES)
 				)
-				value = DEFAULT_OPSI_SCRIPT_ARCHITECTURE
+				value = "auto"
+
 		if section.startswith(("event_", "precondition_")):
 			if option.endswith(("_warning_time", "_user_cancelable")):
 				try:
@@ -959,7 +973,7 @@ class Config:
 		config_ids = [
 			"clientconfig.*",  # everything starting with clientconfig
 			"opsiclientd.*",  # everything starting with opsiclientd
-			"opsi-script.windows_architecture",
+			"opsi-script.architecture",
 		]
 		config_states = {}
 		use_get_objects = True
@@ -1037,9 +1051,8 @@ class Config:
 				changed = self.set("depot_server", "username", values[0])
 			elif config_id == "clientconfig.suspend_bitlocker_on_reboot":
 				changed = self.set("global", "suspend_bitlocker_on_reboot", values[0])
-			elif config_id == "opsi-script.windows_architecture":
-				if RUNNING_ON_WINDOWS:
-					changed = self.set("action_processor", "windows_architecture", values[0])
+			elif config_id == "opsi-script.architecture":
+				changed = self.set("action_processor", "architecture", values[0])
 			elif config_id == "clientconfig.wan_vpn" or config_id.startswith("clientconfig.smart_cache"):
 				logger.debug("Got config state from service: %r=%r", config_id, values)
 				continue  # skip wan_vpn and smart_cache related configs as they are handled separately

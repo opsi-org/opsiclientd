@@ -250,6 +250,7 @@ def test_update_action_processor_uses_configured_architecture(tmp_path: Path, ex
 		patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=service_client),
 		patch.object(event_processing.config, "get", side_effect=lambda section, option: options[(section, option)]),
 		patch.object(type(event_processing.config), "action_processor_architecture", new_callable=PropertyMock, return_value="x64"),
+		patch.object(type(event_processing.config), "default_action_processor_architecture", new_callable=PropertyMock, return_value="x86"),
 		patch.object(
 			event_processing.config,
 			"get_action_processor_remote_dir",
@@ -271,7 +272,9 @@ def test_get_config_from_service_keeps_cache_service_after_connection_restart() 
 	with ExitStack() as stack:
 		stack.enter_context(patch.object(EventProcessingThread, "service_client", new_callable=PropertyMock, return_value=MagicMock()))
 		stack.enter_context(
-			patch.object(EventProcessingThread, "permanent_service_connection", new_callable=PropertyMock, return_value=permanent_connection)
+			patch.object(
+				EventProcessingThread, "permanent_service_connection", new_callable=PropertyMock, return_value=permanent_connection
+			)
 		)
 		stack.enter_context(patch.object(event_processing.config, "get", side_effect=["https://old", False, "https://old", True]))
 		stack.enter_context(patch.object(event_processing.config, "getFromService"))

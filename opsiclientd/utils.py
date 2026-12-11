@@ -148,6 +148,36 @@ def get_architecture_from_dos_binary(filename: str | Path) -> str | None:
 	return machines.get(machine)
 
 
+def get_architecture_from_elf_binary(filename: str | Path) -> str | None:
+	"""Returns "x86", "x64" or "arm64" from the header of an ELF binary, None if unknown."""
+	machines = {3: "x86", 62: "x64", 183: "arm64"}
+	with open(filename, "rb") as file:
+		header = file.read(20)
+	if len(header) < 20 or header[:4] != b"\x7fELF" or header[5] not in (1, 2):
+		return None
+	(machine,) = struct.unpack_from("<H" if header[5] == 1 else ">H", header, 18)
+	return machines.get(machine)
+
+
+def get_architecture_from_mach_binary(filename: str | Path) -> str | None:
+	"""Returns the architectures ("x86", "x64", "arm64") of a Mach-O binary, separated by comma for universal binaries, None if unknown."""
+	cpu_types = {0x00000007: "x86", 0x01000007: "x64", 0x0100000C: "arm64"}
+	with open(filename, "rb") as file:
+		header = file.read(8)
+		if len(header) < 8:
+			return None
+		if header[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+			cpu_type_list = [struct.unpack_from("<I", header, 4)[0]]
+		elif header[:4] == b"\xca\xfe\xba\xbe":
+			(count,) = struct.unpack_from(">I", header, 4)
+			entries = file.read(20 * min(count, 16))
+			cpu_type_list = [struct.unpack_from(">I", entries, 20 * idx)[0] for idx in range(len(entries) // 20)]
+		else:
+			return None
+	architectures = [cpu_types[cpu_type] for cpu_type in cpu_type_list if cpu_type in cpu_types]
+	return ", ".join(architectures) or None
+
+
 def log_network_status() -> None:
 	status_string = ""
 	for interface in get_network_info().interfaces:

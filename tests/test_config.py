@@ -13,6 +13,7 @@ import shutil
 import socket
 import sys
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from ipaddress import ip_address
 from pathlib import Path
@@ -159,39 +160,77 @@ def test_wan_vpn_clientconfig(tmp_path: Path, states: dict[str, list[bool]], exp
 
 
 @pytest.fixture
-def windows_config() -> Iterator[Config]:
-	with (
-		patch("opsiclientd.Config.RUNNING_ON_WINDOWS", True),
-		patch.object(config, "_config", deepcopy(config._config)),
-	):
-		config._config["action_processor"]["windows_architecture"] = "x86"
-		config._config["action_processor"]["remote_dir"] = "opsi-script\\windows\\x86"
+def opsi_script_config() -> Iterator[Config]:
+	with patch.object(config, "_config", deepcopy(config._config)):
+		config._config["action_processor"]["architecture"] = "auto"
 		yield config
 
 
-def test_opsi_script_architecture_default(windows_config: Config) -> None:
-	assert windows_config.action_processor_architecture == "x86"
-	assert windows_config.get_action_processor_remote_dir() == "opsi-script\\windows\\x86"
+@contextmanager
+def system(name: str, machine: str) -> Iterator[None]:
+	with (
+		patch("opsiclientd.Config.RUNNING_ON_WINDOWS", name == "windows"),
+		patch("opsiclientd.Config.RUNNING_ON_LINUX", name == "linux"),
+		patch("opsiclientd.Config.RUNNING_ON_MACOS", name == "macos"),
+		patch("platform.machine", return_value=machine),
+	):
+		yield
 
 
-@pytest.mark.parametrize("value, expected", [("x64", "x64"), (" X64 ", "x64"), ("X86", "x86"), ("arm", "x86"), ("32", "x86")])
-def test_opsi_script_architecture_from_service(windows_config: Config, value: str, expected: str) -> None:
+@pytest.mark.parametrize(
+	"name, machine, expected",
+	[
+		("windows", "AMD64", "x86"),
+		("windows", "ARM64", "x86"),
+		("linux", "x86_64", "x64"),
+		("macos", "arm64", "x64"),
+		("macos", "x86_64", "x64"),
+	],
+)
+def test_opsi_script_architecture_auto(opsi_script_config: Config, name: str, machine: str, expected: str) -> None:
+	assert opsi_script_config.get("action_processor", "architecture") == "auto"
+	with system(name, machine):
+		assert opsi_script_config.action_processor_architecture == expected
+		assert opsi_script_config.default_action_processor_architecture == expected
+
+
+@pytest.mark.parametrize(
+	"value, expected",
+	[("x64", "x64"), (" X64 ", "x64"), ("X86", "x86"), ("ARM64", "arm64"), ("auto", "auto"), ("arm", "auto"), ("32", "auto")],
+)
+def test_opsi_script_architecture_from_service(opsi_script_config: Config, value: str, expected: str) -> None:
 	service = MagicMock()
-	service.configState_getValues.return_value = {"client.opsi.test": {"opsi-script.windows_architecture": [value]}}
+	service.configState_getValues.return_value = {"client.opsi.test": {"opsi-script.architecture": [value]}}
 	with patch("opsiclientd.State.State.initialize"), patch("opsiclientd.State.State.set"):
-		windows_config.set("global", "host_id", "client.opsi.test")
-		windows_config.getFromService(service)
-	assert "opsi-script.windows_architecture" in service.configState_getValues.call_args.kwargs["config_ids"]
-	assert windows_config.get("action_processor", "windows_architecture") == expected
-	with patch("platform.machine", return_value="AMD64"):
-		assert windows_config.action_processor_architecture == expected
+		opsi_script_config.set("global", "host_id", "client.opsi.test")
+		opsi_script_config.getFromService(service)
+	assert "opsi-script.architecture" in service.configState_getValues.call_args.kwargs["config_ids"]
+	assert opsi_script_config.get("action_processor", "architecture") == expected
 
 
-@pytest.mark.parametrize("machine, expected", [("AMD64", "x64"), ("ARM64", "x64"), ("x86", "x86"), ("i386", "x86")])
-def test_opsi_script_architecture_depends_on_windows_architecture(windows_config: Config, machine: str, expected: str) -> None:
-	windows_config.set("action_processor", "windows_architecture", "x64")
-	with patch("platform.machine", return_value=machine):
-		assert windows_config.action_processor_architecture == expected
+@pytest.mark.parametrize(
+	"name, machine, requested, expected",
+	[
+		("windows", "AMD64", "x64", "x64"),
+		("windows", "ARM64", "x64", "x64"),
+		("windows", "x86", "x64", "x86"),
+		("windows", "AMD64", "arm64", "x86"),
+		("windows", "AMD64", "x86", "x86"),
+		("macos", "arm64", "arm64", "arm64"),
+		("macos", "arm64", "x64", "x64"),
+		("macos", "x86_64", "arm64", "x64"),
+		("macos", "arm64", "x86", "x64"),
+		("linux", "aarch64", "arm64", "arm64"),
+		("linux", "x86_64", "arm64", "x64"),
+		("linux", "x86_64", "x86", "x64"),
+	],
+)
+def test_opsi_script_architecture_depends_on_system(
+	opsi_script_config: Config, name: str, machine: str, requested: str, expected: str
+) -> None:
+	opsi_script_config.set("action_processor", "architecture", requested)
+	with system(name, machine):
+		assert opsi_script_config.action_processor_architecture == expected
 
 
 @pytest.mark.parametrize(
@@ -201,18 +240,15 @@ def test_opsi_script_architecture_depends_on_windows_architecture(windows_config
 		("opsi-script\\\\windows\\\\x86", "x64", "opsi-script\\\\windows\\\\x64"),
 		("opsi-script/windows/x64/", "x86", "opsi-script/windows/x86/"),
 		("opsi-script\\Windows\\X86", "x64", "opsi-script\\Windows\\x64"),
+		("opsi-script/linux/x64", "arm64", "opsi-script/linux/arm64"),
+		("opsi-script/macos/x64/opsi-script.app", "arm64", "opsi-script/macos/arm64/opsi-script.app"),
 		("opsi-script\\custom\\x86", "x64", "opsi-script\\custom\\x86"),
-		("opsi-script\\windows\\x86\\bin", "x64", "opsi-script\\windows\\x86\\bin"),
+		("opsi-script\\windows\\x86custom", "x64", "opsi-script\\windows\\x86custom"),
 	],
 )
-def test_opsi_script_remote_dir_architecture(windows_config: Config, remote_dir: str, architecture: str, expected: str) -> None:
-	windows_config._config["action_processor"]["remote_dir"] = remote_dir
-	assert windows_config.get_action_processor_remote_dir(architecture) == expected
-
-
-def test_opsi_script_architecture_ignored_on_posix() -> None:
-	with patch("opsiclientd.Config.RUNNING_ON_WINDOWS", False):
-		assert config.action_processor_architecture == "x86"
+def test_opsi_script_remote_dir_architecture(opsi_script_config: Config, remote_dir: str, architecture: str, expected: str) -> None:
+	opsi_script_config._config["action_processor"]["remote_dir"] = remote_dir
+	assert opsi_script_config.get_action_processor_remote_dir(architecture) == expected
 
 
 def test_startup_reads_configured_state_file(tmp_path: Path) -> None:

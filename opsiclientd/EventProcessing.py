@@ -35,7 +35,7 @@ from opsi.system.network import mount_network_share, unmount_network_share
 from opsi.system.session import lock_session, logoff_session
 
 from opsiclientd import __version__
-from opsiclientd.Config import DEFAULT_OPSI_SCRIPT_ARCHITECTURE, Config
+from opsiclientd.Config import Config
 from opsiclientd.Events.SyncCompleted import SyncCompletedEvent
 from opsiclientd.Events.Utilities.Generators import reconfigureEventGenerators
 from opsiclientd.Exceptions import CanceledByUserError, ConfigurationError
@@ -49,6 +49,8 @@ from opsiclientd.SystemCheck import RUNNING_ON_DARWIN, RUNNING_ON_LINUX, RUNNING
 from opsiclientd.Timeline import Timeline
 from opsiclientd.utils import (
 	get_architecture_from_dos_binary,
+	get_architecture_from_elf_binary,
+	get_architecture_from_mach_binary,
 	get_include_exclude_product_ids,
 	get_version_from_dos_binary,
 	get_version_from_elf_binary,
@@ -355,25 +357,27 @@ class EventProcessingThread(threading.Thread):
 		action_processor_local_file = os.path.join(action_processor_local_dir, action_processor_filename)
 		name = os.path.basename(action_processor_local_file).replace(".exe", "")
 		version = "?"
-		try:
-			if RUNNING_ON_WINDOWS:
-				version = get_version_from_dos_binary(action_processor_local_file)
-			elif RUNNING_ON_LINUX:
-				version = get_version_from_elf_binary(action_processor_local_file)
-			elif RUNNING_ON_MACOS:
-				version = get_version_from_mach_binary(action_processor_local_file)
-		except ValueError as err:
-			logger.error(err)
-
-		logger.notice("Action processor name '%s', version '%s'", name, version)
+		architecture = None
 		if RUNNING_ON_WINDOWS:
+			get_version, get_architecture = get_version_from_dos_binary, get_architecture_from_dos_binary
+		elif RUNNING_ON_LINUX:
+			get_version, get_architecture = get_version_from_elf_binary, get_architecture_from_elf_binary
+		elif RUNNING_ON_MACOS:
+			get_version, get_architecture = get_version_from_mach_binary, get_architecture_from_mach_binary
+		else:
+			get_version = get_architecture = None
+		if get_version and get_architecture:
 			try:
-				architecture = get_architecture_from_dos_binary(action_processor_local_file)
-			except OSError as err:
+				version = get_version(action_processor_local_file)
+			except ValueError as err:
+				logger.error(err)
+			try:
+				architecture = get_architecture(action_processor_local_file)
+			except (ValueError, OSError) as err:
 				logger.debug("Failed to get architecture of '%s': %s", action_processor_local_file, err)
-				architecture = None
-			if architecture:
-				version = f"{version} ({architecture})"
+		logger.notice("Action processor name '%s', version '%s', architecture '%s'", name, version, architecture)
+		if architecture:
+			version = f"{version} ({architecture})"
 		self._actionProcessorInfoSubject.setMessage(f"{name} {version}")
 
 	def mountDepotShare(self) -> None:
@@ -541,15 +545,16 @@ class EventProcessingThread(threading.Thread):
 				actionProcessorCommonDir = os.path.join(depot_drive, commonname)
 
 			architecture = config.action_processor_architecture
+			default_architecture = config.default_action_processor_architecture
 			actionProcessorRemoteDir = get_remote_dir(architecture)
-			if architecture != DEFAULT_OPSI_SCRIPT_ARCHITECTURE and not os.path.isdir(actionProcessorRemoteDir):
+			if architecture != default_architecture and not os.path.isdir(actionProcessorRemoteDir):
 				logger.warning(
 					"Directory '%s' of opsi-script %s not found, falling back to %s",
 					actionProcessorRemoteDir,
 					architecture,
-					DEFAULT_OPSI_SCRIPT_ARCHITECTURE,
+					default_architecture,
 				)
-				architecture = DEFAULT_OPSI_SCRIPT_ARCHITECTURE
+				architecture = default_architecture
 				actionProcessorRemoteDir = get_remote_dir(architecture)
 			logger.notice(
 				"Updating action processor (%s) from %s '%s' (common dir '%s')",

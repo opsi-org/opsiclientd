@@ -110,3 +110,50 @@ def test_get_architecture_from_dos_binary_no_pe(tmp_path: Path) -> None:
 	binary = tmp_path / "opsi-script"
 	binary.write_bytes(b"\x7fELF" + bytes(100))
 	assert utils.get_architecture_from_dos_binary(binary) is None
+
+
+@pytest.mark.parametrize("data, expected", [(1, "x86"), (2, "x86"), (3, None)])
+def test_get_architecture_from_elf_binary_endianness_and_machine(tmp_path: Path, data: int, expected: str | None) -> None:
+	# EI_DATA 1 = little endian: x86, 2 = big endian: machine 0x0003 is read as 3 (x86) as well
+	header = bytearray(b"\x7fELF" + bytes(16))
+	header[5] = data
+	header[18:20] = (3).to_bytes(2, "little" if data == 1 else "big")
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(bytes(header))
+	assert utils.get_architecture_from_elf_binary(binary) == expected
+
+
+@pytest.mark.parametrize("machine, expected", [(62, "x64"), (183, "arm64"), (40, None)])
+def test_get_architecture_from_elf_binary(tmp_path: Path, machine: int, expected: str | None) -> None:
+	header = bytearray(b"\x7fELF" + bytes(16))
+	header[5] = 1
+	header[18:20] = machine.to_bytes(2, "little")
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(bytes(header))
+	assert utils.get_architecture_from_elf_binary(binary) == expected
+
+
+def test_get_architecture_from_elf_binary_no_elf(tmp_path: Path) -> None:
+	binary = tmp_path / "opsi-script.exe"
+	binary.write_bytes(b"MZ" + bytes(100))
+	assert utils.get_architecture_from_elf_binary(binary) is None
+
+
+@pytest.mark.parametrize("cpu_type, expected", [(0x01000007, "x64"), (0x0100000C, "arm64"), (7, "x86"), (18, None)])
+def test_get_architecture_from_mach_binary(tmp_path: Path, cpu_type: int, expected: str | None) -> None:
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(b"\xcf\xfa\xed\xfe" + cpu_type.to_bytes(4, "little") + bytes(24))
+	assert utils.get_architecture_from_mach_binary(binary) == expected
+
+
+def test_get_architecture_from_mach_binary_universal(tmp_path: Path) -> None:
+	entries = b"".join(cpu_type.to_bytes(4, "big") + bytes(16) for cpu_type in (0x01000007, 0x0100000C))
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(b"\xca\xfe\xba\xbe" + (2).to_bytes(4, "big") + entries)
+	assert utils.get_architecture_from_mach_binary(binary) == "x64, arm64"
+
+
+def test_get_architecture_from_mach_binary_no_mach(tmp_path: Path) -> None:
+	binary = tmp_path / "opsi-script"
+	binary.write_bytes(b"\x7fELF" + bytes(100))
+	assert utils.get_architecture_from_mach_binary(binary) is None
