@@ -215,7 +215,7 @@ class EventProcessingThread(threading.Thread):
 			start_delay = config.get("notification_server", "start_delay") or 0
 			if start_delay and start_delay > 0:
 				logger.notice("Starting control server with delay of %d seconds", start_delay)
-				for _ in range(start_delay):
+				for _sd_sec in range(start_delay):
 					if self._notificationServerShouldStop:
 						return
 					time.sleep(1)
