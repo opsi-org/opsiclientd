@@ -187,7 +187,10 @@ build:pyinstaller-macos-x64:
     - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_MACOS_X64}" | sh
     - uv self update
     - uv sync --frozen
-    - uv run opsi-dev-cli -l info pyinstaller build --sign-and-notarize
+    - uv run opsi-dev-cli -l info pyinstaller build
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd_rpc
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/action_processor_starter
     - mv dist/opsiclientd opsiclientd_macos_x64
     # Check if binary is working
     - ./opsiclientd_macos_x64/opsiclientd --version
@@ -208,7 +211,10 @@ build:pyinstaller-macos-arm64:
     - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_MACOS_ARM64}" | sh
     - uv self update
     - uv sync --frozen
-    - uv run opsi-dev-cli -l info pyinstaller build --sign-and-notarize
+    - uv run opsi-dev-cli -l info pyinstaller build
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd_rpc
+    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/action_processor_starter
     - mv dist/opsiclientd opsiclientd_macos_arm64
     # Check if binary is working
     - ./opsiclientd_macos_arm64/opsiclientd --version
