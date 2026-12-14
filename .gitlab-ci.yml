@@ -188,9 +188,11 @@ build:pyinstaller-macos-x64:
     - uv self update
     - uv sync --frozen
     - uv run opsi-dev-cli -l info pyinstaller build
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd_rpc
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/action_processor_starter
+    # Sign all libraries and executables with the same identity, otherwise libpython cannot be loaded (different Team IDs)
+    - uv run opsi-dev-cli -l info apple sign dist/opsiclientd
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/opsiclientd
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/opsiclientd_rpc
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/action_processor_starter
     - mv dist/opsiclientd opsiclientd_macos_x64
     # Check if binary is working
     - ./opsiclientd_macos_x64/opsiclientd --version
@@ -212,9 +214,11 @@ build:pyinstaller-macos-arm64:
     - uv self update
     - uv sync --frozen
     - uv run opsi-dev-cli -l info pyinstaller build
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/opsiclientd_rpc
-    - uv run opsi-dev-cli -l info apple sign-and-notarize dist/opsiclientd/action_processor_starter
+    # Sign all libraries and executables with the same identity, otherwise libpython cannot be loaded (different Team IDs)
+    - uv run opsi-dev-cli -l info apple sign dist/opsiclientd
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/opsiclientd
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/opsiclientd_rpc
+    - uv run opsi-dev-cli -l info apple notarize dist/opsiclientd/action_processor_starter
     - mv dist/opsiclientd opsiclientd_macos_arm64
     # Check if binary is working
     - ./opsiclientd_macos_arm64/opsiclientd --version
