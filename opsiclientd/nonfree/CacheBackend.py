@@ -6,6 +6,7 @@
 Cache-Backend for Clients.
 """
 
+import fnmatch
 import inspect
 import json
 import warnings
@@ -188,13 +189,13 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 			filtered_data: dict[str, dict[str, list[Any]]] = {}
 			for object_id, values1 in data.items():
 				for config_id, values2 in values1.items():
-					if config_id not in config_ids:
+					if not any(fnmatch.fnmatchcase(config_id, pattern) for pattern in config_ids):
 						continue
 					if object_id not in filtered_data:
 						filtered_data[object_id] = {}
 					filtered_data[object_id][config_id] = values2
 
-			return data
+			return filtered_data
 		except Exception as err:
 			logger.error("Failed to read config values cache file '%s': %s", self._configValuesCacheFile, err)
 		return {}
@@ -613,7 +614,7 @@ class ClientCacheBackend(ConfigDataBackend, ModificationTrackingBackend):
 				file.write(
 					json.dumps(
 						self._masterBackend.configState_getValues(  # ty: ignore[missing-attribute]
-							config_ids=["clientconfig.*", "opsiclientd.*"], object_ids=self._clientId, with_defaults=True
+							config_ids=["clientconfig.*", "opsiclientd.*", "opsi-script.*"], object_ids=self._clientId, with_defaults=True
 						)
 					)
 				)
