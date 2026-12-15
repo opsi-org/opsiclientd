@@ -24,7 +24,7 @@ from opsi.file.ini import INIFile
 from opsi.logging import LOG_NOTICE, get_logger, logging_config, secret_filter
 from opsi.opsi.service.client import ServiceClient, ServiceVerificationFlags
 from opsi.opsi.service.model.object import serialize
-from opsi.opsi.service.model.type import to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
+from opsi.opsi.service.model.type import Architecture, to_bool, to_host_id, to_list, to_product_id_list, to_string, to_string_list
 from opsi.process import run_command
 from opsi.system.network import get_fqdn, get_network_info
 
@@ -35,7 +35,9 @@ if TYPE_CHECKING:
 
 	from opsiclientd.Events.Basic import Event
 
-OPSI_SCRIPT_ARCHITECTURES = ("auto", "sysnative", "x86", "x64", "arm64")
+OPSI_SCRIPT_ARCHITECTURES = (Architecture.X86, Architecture.X64, Architecture.ARM64)
+# Values of action_processor.architecture, auto and sysnative are resolved to an architecture
+OPSI_SCRIPT_ARCHITECTURE_CONFIG_VALUES = ("auto", "sysnative", *OPSI_SCRIPT_ARCHITECTURES)
 # The architecture segment of a path like opsi-script/windows/x86 or opsi-script/macos/x64/opsi-script.app
 OPSI_SCRIPT_ARCHITECTURE_DIR_REGEX = re.compile(r"((?:^|[\\/])(?:windows|linux|macos)[\\/]+)(?:x86|x64|arm64)(?=[\\/]|$)", re.IGNORECASE)
 
@@ -466,9 +468,9 @@ class Config:
 		return "opsi-script"
 
 	@property
-	def default_action_processor_architecture(self) -> str:
+	def default_action_processor_architecture(self) -> Architecture:
 		"""Architecture of opsi-script that "auto" is resolved to."""
-		return "x86" if RUNNING_ON_WINDOWS else "x64"
+		return Architecture.X86 if RUNNING_ON_WINDOWS else Architecture.X64
 
 	@staticmethod
 	def _running_on_apple_silicon() -> bool:
@@ -481,50 +483,50 @@ class Config:
 			return False
 
 	@staticmethod
-	def _opsiclientd_architecture() -> str | None:
-		"""Architecture ("x86", "x64" or "arm64") of the opsiclientd (Python) binary, None if unknown."""
-		architectures = {
-			"x86": "x86",
-			"i386": "x86",
-			"i686": "x86",
-			"amd64": "x64",
-			"x86_64": "x64",
-			"arm64": "arm64",
-			"aarch64": "arm64",
-		}
-		build_platform = sysconfig.get_platform().lower()
-		if build_platform == "win32":
-			return "x86"
-		# win-amd64, win-arm64, linux-x86_64, linux-aarch64, macosx-11.0-arm64 ...
-		architecture = architectures.get(build_platform.rsplit("-", 1)[-1])
-		if architecture or RUNNING_ON_WINDOWS:
-			return architecture
-		# Universal macOS binary, the architecture of the running process is used
-		return architectures.get(platform.machine().lower())
+	def _opsiclientd_architecture() -> Architecture | None:
+		"""Architecture of the opsiclientd (Python) binary, None if unknown."""
+		# win32, win-amd64, win-arm64, linux-x86_64, linux-aarch64, macosx-11.0-arm64 ...
+		candidates = [sysconfig.get_platform().rsplit("-", 1)[-1]]
+		if not RUNNING_ON_WINDOWS:
+			# Universal macOS binary: the architecture of the running process is used
+			candidates.append(platform.machine())
+		for candidate in candidates:
+			try:
+				return Architecture(candidate)
+			except ValueError:
+				continue
+		return None
 
 	@classmethod
-	def _supported_action_processor_architectures(cls) -> tuple[str, ...]:
+	def _supported_action_processor_architectures(cls) -> tuple[Architecture, ...]:
 		machine = platform.machine().lower()
 		arm = machine in ("arm64", "aarch64") or (RUNNING_ON_MACOS and cls._running_on_apple_silicon())
 		if RUNNING_ON_WINDOWS:
-			return ("x86", "x64") if arm or machine in ("amd64", "x86_64") else ("x86",)
-		return ("x64", "arm64") if arm else ("x64",)
+			return (Architecture.X86, Architecture.X64) if arm or machine in ("amd64", "x86_64") else (Architecture.X86,)
+		return (Architecture.X64, Architecture.ARM64) if arm else (Architecture.X64,)
 
 	@property
-	def action_processor_architecture(self) -> str:
+	def action_processor_architecture(self) -> Architecture:
 		"""
-		Architecture of opsi-script to use: "x86", "x64" or "arm64".
+		Architecture of opsi-script to use: x86, x64 or arm64.
 		"auto" and architectures that are not supported by the system are resolved to the default architecture of the system.
 		"sysnative" is resolved to the architecture of the opsiclientd binary.
 		"""
-		requested = self._config["action_processor"].get("architecture", "auto")
+		configured = self._config["action_processor"].get("architecture", "auto")
 		default = self.default_action_processor_architecture
-		if requested == "auto":
+		requested: Architecture | None
+		if configured == "auto":
 			return default
-		if requested == "sysnative":
+		if configured == "sysnative":
 			requested = self._opsiclientd_architecture()
 			if not requested:
 				logger.warning("Failed to detect the architecture of opsiclientd, using %s", default)
+				return default
+		else:
+			try:
+				requested = Architecture(configured)
+			except ValueError:
+				logger.error("Invalid opsi-script architecture %r, using %s", configured, default)
 				return default
 		if requested not in self._supported_action_processor_architectures():
 			logger.warning(
@@ -533,7 +535,7 @@ class Config:
 			return default
 		return requested
 
-	def get_action_processor_remote_dir(self, architecture: str | None = None) -> str:
+	def get_action_processor_remote_dir(self, architecture: Architecture | None = None) -> str:
 		"""
 		Returns action_processor.remote_dir for the architecture of opsi-script.
 		Only the architecture directory that follows "windows", "linux" or "macos" is replaced,
@@ -603,9 +605,11 @@ class Config:
 
 		if section == "action_processor" and option == "architecture":
 			value = str(value).strip().lower()
-			if value not in OPSI_SCRIPT_ARCHITECTURES:
+			if value not in OPSI_SCRIPT_ARCHITECTURE_CONFIG_VALUES:
 				logger.error(
-					"Invalid opsi-script architecture %r, valid values are %s, using auto", value, ", ".join(OPSI_SCRIPT_ARCHITECTURES)
+					"Invalid opsi-script architecture %r, valid values are %s, using auto",
+					value,
+					", ".join(OPSI_SCRIPT_ARCHITECTURE_CONFIG_VALUES),
 				)
 				value = "auto"
 

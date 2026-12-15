@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from opsi.opsi.service.model.type import Architecture
 
 from opsiclientd import utils
 
@@ -96,8 +97,10 @@ def test_get_available_drive_letter_not_windows(monkeypatch: pytest.MonkeyPatch)
 		utils.get_available_drive_letter()
 
 
-@pytest.mark.parametrize("machine, expected", [(0x014C, "x86"), (0x8664, "x64"), (0xAA64, "arm64"), (0x1234, None)])
-def test_get_architecture_from_dos_binary(tmp_path: Path, machine: int, expected: str | None) -> None:
+@pytest.mark.parametrize(
+	"machine, expected", [(0x014C, [Architecture.X86]), (0x8664, [Architecture.X64]), (0xAA64, [Architecture.ARM64]), (0x1234, [])]
+)
+def test_get_architecture_from_dos_binary(tmp_path: Path, machine: int, expected: list[Architecture]) -> None:
 	header = bytearray(64)
 	header[:2] = b"MZ"
 	header[0x3C:0x40] = (64).to_bytes(4, "little")
@@ -109,11 +112,11 @@ def test_get_architecture_from_dos_binary(tmp_path: Path, machine: int, expected
 def test_get_architecture_from_dos_binary_no_pe(tmp_path: Path) -> None:
 	binary = tmp_path / "opsi-script"
 	binary.write_bytes(b"\x7fELF" + bytes(100))
-	assert utils.get_architecture_from_dos_binary(binary) is None
+	assert utils.get_architecture_from_dos_binary(binary) == []
 
 
-@pytest.mark.parametrize("data, expected", [(1, "x86"), (2, "x86"), (3, None)])
-def test_get_architecture_from_elf_binary_endianness_and_machine(tmp_path: Path, data: int, expected: str | None) -> None:
+@pytest.mark.parametrize("data, expected", [(1, [Architecture.X86]), (2, [Architecture.X86]), (3, [])])
+def test_get_architecture_from_elf_binary_endianness_and_machine(tmp_path: Path, data: int, expected: list[Architecture]) -> None:
 	# EI_DATA 1 = little endian: x86, 2 = big endian: machine 0x0003 is read as 3 (x86) as well
 	header = bytearray(b"\x7fELF" + bytes(16))
 	header[5] = data
@@ -123,8 +126,8 @@ def test_get_architecture_from_elf_binary_endianness_and_machine(tmp_path: Path,
 	assert utils.get_architecture_from_elf_binary(binary) == expected
 
 
-@pytest.mark.parametrize("machine, expected", [(62, "x64"), (183, "arm64"), (40, None)])
-def test_get_architecture_from_elf_binary(tmp_path: Path, machine: int, expected: str | None) -> None:
+@pytest.mark.parametrize("machine, expected", [(62, [Architecture.X64]), (183, [Architecture.ARM64]), (40, [])])
+def test_get_architecture_from_elf_binary(tmp_path: Path, machine: int, expected: list[Architecture]) -> None:
 	header = bytearray(b"\x7fELF" + bytes(16))
 	header[5] = 1
 	header[18:20] = machine.to_bytes(2, "little")
@@ -136,11 +139,13 @@ def test_get_architecture_from_elf_binary(tmp_path: Path, machine: int, expected
 def test_get_architecture_from_elf_binary_no_elf(tmp_path: Path) -> None:
 	binary = tmp_path / "opsi-script.exe"
 	binary.write_bytes(b"MZ" + bytes(100))
-	assert utils.get_architecture_from_elf_binary(binary) is None
+	assert utils.get_architecture_from_elf_binary(binary) == []
 
 
-@pytest.mark.parametrize("cpu_type, expected", [(0x01000007, "x64"), (0x0100000C, "arm64"), (7, "x86"), (18, None)])
-def test_get_architecture_from_mach_binary(tmp_path: Path, cpu_type: int, expected: str | None) -> None:
+@pytest.mark.parametrize(
+	"cpu_type, expected", [(0x01000007, [Architecture.X64]), (0x0100000C, [Architecture.ARM64]), (7, [Architecture.X86]), (18, [])]
+)
+def test_get_architecture_from_mach_binary(tmp_path: Path, cpu_type: int, expected: list[Architecture]) -> None:
 	binary = tmp_path / "opsi-script"
 	binary.write_bytes(b"\xcf\xfa\xed\xfe" + cpu_type.to_bytes(4, "little") + bytes(24))
 	assert utils.get_architecture_from_mach_binary(binary) == expected
@@ -150,10 +155,10 @@ def test_get_architecture_from_mach_binary_universal(tmp_path: Path) -> None:
 	entries = b"".join(cpu_type.to_bytes(4, "big") + bytes(16) for cpu_type in (0x01000007, 0x0100000C))
 	binary = tmp_path / "opsi-script"
 	binary.write_bytes(b"\xca\xfe\xba\xbe" + (2).to_bytes(4, "big") + entries)
-	assert utils.get_architecture_from_mach_binary(binary) == "x64, arm64"
+	assert utils.get_architecture_from_mach_binary(binary) == [Architecture.X64, Architecture.ARM64]
 
 
 def test_get_architecture_from_mach_binary_no_mach(tmp_path: Path) -> None:
 	binary = tmp_path / "opsi-script"
 	binary.write_bytes(b"\x7fELF" + bytes(100))
-	assert utils.get_architecture_from_mach_binary(binary) is None
+	assert utils.get_architecture_from_mach_binary(binary) == []

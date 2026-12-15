@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from opsi.logging import get_logger
+from opsi.opsi.service.model.type import Architecture
 from opsi.system.network import get_network_info
 from opsi.system.session import get_display_sessions
 
@@ -132,40 +133,40 @@ def get_version_from_dos_binary(filename: str | Path) -> str:
 	raise ValueError(f"No version information embedded in '{filename}'")
 
 
-def get_architecture_from_dos_binary(filename: str | Path) -> str | None:
-	"""Returns "x86", "x64" or "arm64" from the PE header of a Windows binary, None if unknown."""
-	machines = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
+def get_architecture_from_dos_binary(filename: str | Path) -> list[Architecture]:
+	"""Returns the architecture from the PE header of a Windows binary, an empty list if unknown."""
+	machines = {0x014C: Architecture.X86, 0x8664: Architecture.X64, 0xAA64: Architecture.ARM64}
 	with open(filename, "rb") as file:
 		header = file.read(64)
 		if len(header) < 64 or header[:2] != b"MZ":
-			return None
+			return []
 		(pe_offset,) = struct.unpack_from("<I", header, 0x3C)
 		file.seek(pe_offset)
 		pe_header = file.read(6)
 	if len(pe_header) < 6 or pe_header[:4] != b"PE\0\0":
-		return None
+		return []
 	(machine,) = struct.unpack_from("<H", pe_header, 4)
-	return machines.get(machine)
+	return [machines[machine]] if machine in machines else []
 
 
-def get_architecture_from_elf_binary(filename: str | Path) -> str | None:
-	"""Returns "x86", "x64" or "arm64" from the header of an ELF binary, None if unknown."""
-	machines = {3: "x86", 62: "x64", 183: "arm64"}
+def get_architecture_from_elf_binary(filename: str | Path) -> list[Architecture]:
+	"""Returns the architecture from the header of an ELF binary, an empty list if unknown."""
+	machines = {3: Architecture.X86, 62: Architecture.X64, 183: Architecture.ARM64}
 	with open(filename, "rb") as file:
 		header = file.read(20)
 	if len(header) < 20 or header[:4] != b"\x7fELF" or header[5] not in (1, 2):
-		return None
+		return []
 	(machine,) = struct.unpack_from("<H" if header[5] == 1 else ">H", header, 18)
-	return machines.get(machine)
+	return [machines[machine]] if machine in machines else []
 
 
-def get_architecture_from_mach_binary(filename: str | Path) -> str | None:
-	"""Returns the architectures ("x86", "x64", "arm64") of a Mach-O binary, separated by comma for universal binaries, None if unknown."""
-	cpu_types = {0x00000007: "x86", 0x01000007: "x64", 0x0100000C: "arm64"}
+def get_architecture_from_mach_binary(filename: str | Path) -> list[Architecture]:
+	"""Returns the architectures of a Mach-O binary (several for universal binaries), an empty list if unknown."""
+	cpu_types = {0x00000007: Architecture.X86, 0x01000007: Architecture.X64, 0x0100000C: Architecture.ARM64}
 	with open(filename, "rb") as file:
 		header = file.read(8)
 		if len(header) < 8:
-			return None
+			return []
 		if header[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
 			cpu_type_list = [struct.unpack_from("<I", header, 4)[0]]
 		elif header[:4] == b"\xca\xfe\xba\xbe":
@@ -173,9 +174,8 @@ def get_architecture_from_mach_binary(filename: str | Path) -> str | None:
 			entries = file.read(20 * min(count, 16))
 			cpu_type_list = [struct.unpack_from(">I", entries, 20 * idx)[0] for idx in range(len(entries) // 20)]
 		else:
-			return None
-	architectures = [cpu_types[cpu_type] for cpu_type in cpu_type_list if cpu_type in cpu_types]
-	return ", ".join(architectures) or None
+			return []
+	return [cpu_types[cpu_type] for cpu_type in cpu_type_list if cpu_type in cpu_types]
 
 
 def log_network_status() -> None:

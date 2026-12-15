@@ -28,7 +28,7 @@ import psutil
 from opsi.crypt.ssl import read_certs_from_file
 from opsi.logging import LOG_INFO, get_logger, log_context, logging_config
 from opsi.opsi.service.model.object import Product, ProductOnClient
-from opsi.opsi.service.model.type import to_int, to_string, to_string_list, to_string_lower
+from opsi.opsi.service.model.type import Architecture, to_int, to_string, to_string_list, to_string_lower
 from opsi.process import Process, ProcessError, run_command, run_script
 from opsi.system.environment import chdir
 from opsi.system.network import mount_network_share, unmount_network_share
@@ -357,7 +357,7 @@ class EventProcessingThread(threading.Thread):
 		action_processor_local_file = os.path.join(action_processor_local_dir, action_processor_filename)
 		name = os.path.basename(action_processor_local_file).replace(".exe", "")
 		version = "?"
-		architecture = None
+		architectures: list[Architecture] = []
 		if RUNNING_ON_WINDOWS:
 			get_version, get_architecture = get_version_from_dos_binary, get_architecture_from_dos_binary
 		elif RUNNING_ON_LINUX:
@@ -372,10 +372,11 @@ class EventProcessingThread(threading.Thread):
 			except ValueError as err:
 				logger.error(err)
 			try:
-				architecture = get_architecture(action_processor_local_file)
+				architectures = get_architecture(action_processor_local_file)
 			except (ValueError, OSError) as err:
 				logger.debug("Failed to get architecture of '%s': %s", action_processor_local_file, err)
-		logger.notice("Action processor name '%s', version '%s', architecture '%s'", name, version, architecture)
+		architecture = ", ".join(architectures)
+		logger.notice("Action processor name '%s', version '%s', architecture '%s'", name, version, architecture or None)
 		if architecture:
 			version = f"{version} ({architecture})"
 		self._actionProcessorInfoSubject.setMessage(f"{name} {version}")
@@ -519,7 +520,7 @@ class EventProcessingThread(threading.Thread):
 			if not from_cache and RUNNING_ON_WINDOWS:
 				depot_drive += os.sep
 
-			def get_remote_dir(architecture: str) -> str:
+			def get_remote_dir(architecture: Architecture) -> str:
 				dirname = config.get_action_processor_remote_dir(architecture)
 				if not from_cache:
 					return os.path.join(depot_drive, dirname)
