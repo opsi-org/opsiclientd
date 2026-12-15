@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -630,8 +631,8 @@ class Opsiclientd(EventListener, threading.Thread):
 		try:
 			parent = psutil.Process(os.getpid()).parent()
 			parent_name = parent.name() if parent else None
-			event_title = f"opsiclientd {__version__} [python-opsi={python_opsi_version}] running on {platform.platform()!r}"
-			logger.essential(event_title)
+			opsiclientd_version_info = f"opsiclientd {__version__} [python-opsi={python_opsi_version}] running on {platform.platform()!r} (binary architecture: {sysconfig.get_platform()})"
+			logger.essential(opsiclientd_version_info)
 			event_description = f"Parent process: {parent_name}\n"
 			logger.essential(f"Parent process: {parent_name}")
 			event_description += f"Commandline: {' '.join(sys.argv)}\n"
@@ -647,7 +648,7 @@ class Opsiclientd(EventListener, threading.Thread):
 			self.setBlockLogin(True, handleNotifier=False)
 
 			self._opsiclientdRunningEventId = timeline.addEvent(
-				title=event_title, description=event_description, category="opsiclientd_running", durationEvent=True
+				title=opsiclientd_version_info, description=event_description, category="opsiclientd_running", durationEvent=True
 			)
 
 			with self.runControlPipe(), self.runWebserver():
