@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from opsi.logging import DEBUG, INFO, LOG_DEBUG, logger
+from opsi.opsi.service.model.type import Architecture
 from opsi.system.network._network import NetworkInfo, NetworkInterface, NetworkRoute
 
 from opsiclientd import parser
@@ -289,7 +290,7 @@ def test_opsi_script_architecture_sysnative(
 )
 def test_opsi_script_remote_dir_architecture(opsi_script_config: Config, remote_dir: str, architecture: str, expected: str) -> None:
 	opsi_script_config._config["action_processor"]["remote_dir"] = remote_dir
-	assert opsi_script_config.get_action_processor_remote_dir(architecture) == expected
+	assert opsi_script_config.get_action_processor_remote_dir(Architecture(architecture)) == expected
 
 
 def test_startup_reads_configured_state_file(tmp_path: Path) -> None:
