@@ -204,7 +204,16 @@ def test_opsi_script_architecture_arm64_under_rosetta(opsi_script_config: Config
 
 @pytest.mark.parametrize(
 	"value, expected",
-	[("x64", "x64"), (" X64 ", "x64"), ("X86", "x86"), ("ARM64", "arm64"), ("auto", "auto"), ("arm", "auto"), ("32", "auto")],
+	[
+		("x64", "x64"),
+		(" X64 ", "x64"),
+		("X86", "x86"),
+		("ARM64", "arm64"),
+		("auto", "auto"),
+		("SysNative", "sysnative"),
+		("arm", "auto"),
+		("32", "auto"),
+	],
 )
 def test_opsi_script_architecture_from_service(opsi_script_config: Config, value: str, expected: str) -> None:
 	service = MagicMock()
@@ -238,6 +247,30 @@ def test_opsi_script_architecture_depends_on_system(
 ) -> None:
 	opsi_script_config.set("action_processor", "architecture", requested)
 	with system(name, machine):
+		assert opsi_script_config.action_processor_architecture == expected
+
+
+@pytest.mark.parametrize(
+	"name, machine, build_platform, expected",
+	[
+		("windows", "AMD64", "win32", "x86"),
+		("windows", "AMD64", "win-amd64", "x64"),
+		("windows", "ARM64", "win-amd64", "x64"),
+		("windows", "ARM64", "win-arm64", "x86"),
+		("linux", "x86_64", "linux-x86_64", "x64"),
+		("linux", "aarch64", "linux-aarch64", "arm64"),
+		("linux", "x86_64", "linux-i686", "x64"),
+		("macos", "arm64", "macosx-11.0-arm64", "arm64"),
+		("macos", "x86_64", "macosx-10.9-x86_64", "x64"),
+		("macos", "x86_64", "macosx-10.9-universal2", "x64"),
+		("macos", "arm64", "macosx-10.9-universal2", "arm64"),
+	],
+)
+def test_opsi_script_architecture_sysnative(
+	opsi_script_config: Config, name: str, machine: str, build_platform: str, expected: str
+) -> None:
+	opsi_script_config.set("action_processor", "architecture", "sysnative")
+	with system(name, machine), patch("sysconfig.get_platform", return_value=build_platform):
 		assert opsi_script_config.action_processor_architecture == expected
 
 
