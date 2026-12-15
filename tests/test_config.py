@@ -252,26 +252,24 @@ def test_opsi_script_architecture_depends_on_system(
 
 
 @pytest.mark.parametrize(
-	"name, machine, build_platform, expected",
+	"name, machine, apple_silicon, expected",
 	[
-		("windows", "AMD64", "win32", "x86"),
-		("windows", "AMD64", "win-amd64", "x64"),
-		("windows", "ARM64", "win-amd64", "x64"),
-		("windows", "ARM64", "win-arm64", "x86"),
-		("linux", "x86_64", "linux-x86_64", "x64"),
-		("linux", "aarch64", "linux-aarch64", "arm64"),
-		("linux", "x86_64", "linux-i686", "x64"),
-		("macos", "arm64", "macosx-11.0-arm64", "arm64"),
-		("macos", "x86_64", "macosx-10.9-x86_64", "x64"),
-		("macos", "x86_64", "macosx-10.9-universal2", "x64"),
-		("macos", "arm64", "macosx-10.9-universal2", "arm64"),
+		("windows", "AMD64", False, "x64"),
+		("windows", "x86", False, "x86"),
+		("windows", "ARM64", False, "x86"),
+		("linux", "x86_64", False, "x64"),
+		("linux", "aarch64", False, "arm64"),
+		("linux", "i686", False, "x64"),
+		("macos", "arm64", True, "arm64"),
+		("macos", "x86_64", True, "arm64"),
+		("macos", "x86_64", False, "x64"),
 	],
 )
 def test_opsi_script_architecture_sysnative(
-	opsi_script_config: Config, name: str, machine: str, build_platform: str, expected: str
+	opsi_script_config: Config, name: str, machine: str, apple_silicon: bool, expected: str
 ) -> None:
 	opsi_script_config.set("action_processor", "architecture", "sysnative")
-	with system(name, machine), patch("sysconfig.get_platform", return_value=build_platform):
+	with system(name, machine), patch.object(Config, "_running_on_apple_silicon", return_value=apple_silicon):
 		assert opsi_script_config.action_processor_architecture == expected
 
 

@@ -15,7 +15,6 @@ import platform
 import re
 import socket
 import sys
-import sysconfig
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 from urllib.parse import urlparse
@@ -482,27 +481,25 @@ class Config:
 			logger.debug("Failed to detect Apple Silicon: %s", err)
 			return False
 
-	@staticmethod
-	def _opsiclientd_architecture() -> Architecture | None:
-		"""Architecture of the opsiclientd (Python) binary, None if unknown."""
-		# win32, win-amd64, win-arm64, linux-x86_64, linux-aarch64, macosx-11.0-arm64 ...
-		candidates = [sysconfig.get_platform().rsplit("-", 1)[-1]]
-		if not RUNNING_ON_WINDOWS:
-			# Universal macOS binary: the architecture of the running process is used
-			candidates.append(platform.machine())
-		for candidate in candidates:
-			try:
-				return Architecture(candidate)
-			except ValueError:
-				continue
-		return None
+	@classmethod
+	def _is_arm_system(cls) -> bool:
+		return platform.machine().lower() in ("arm64", "aarch64") or (RUNNING_ON_MACOS and cls._running_on_apple_silicon())
+
+	@classmethod
+	def _system_architecture(cls) -> Architecture | None:
+		"""Architecture of the operating system, regardless of the architecture of this process. None if unknown."""
+		if cls._is_arm_system():
+			return Architecture.ARM64
+		try:
+			return Architecture(platform.machine())
+		except ValueError:
+			return None
 
 	@classmethod
 	def _supported_action_processor_architectures(cls) -> tuple[Architecture, ...]:
-		machine = platform.machine().lower()
-		arm = machine in ("arm64", "aarch64") or (RUNNING_ON_MACOS and cls._running_on_apple_silicon())
+		arm = cls._is_arm_system()
 		if RUNNING_ON_WINDOWS:
-			return (Architecture.X86, Architecture.X64) if arm or machine in ("amd64", "x86_64") else (Architecture.X86,)
+			return (Architecture.X86, Architecture.X64) if arm or platform.machine().lower() in ("amd64", "x86_64") else (Architecture.X86,)
 		return (Architecture.X64, Architecture.ARM64) if arm else (Architecture.X64,)
 
 	@property
@@ -510,7 +507,7 @@ class Config:
 		"""
 		Architecture of opsi-script to use: x86, x64 or arm64.
 		"auto" and architectures that are not supported by the system are resolved to the default architecture of the system.
-		"sysnative" is resolved to the architecture of the opsiclientd binary.
+		"sysnative" is resolved to the architecture of the operating system.
 		"""
 		configured = self._config["action_processor"].get("architecture", "auto")
 		default = self.default_action_processor_architecture
@@ -518,9 +515,9 @@ class Config:
 		if configured == "auto":
 			return default
 		if configured == "sysnative":
-			requested = self._opsiclientd_architecture()
+			requested = self._system_architecture()
 			if not requested:
-				logger.warning("Failed to detect the architecture of opsiclientd, using %s", default)
+				logger.warning("Failed to detect the architecture of the system (%s), using %s", platform.machine(), default)
 				return default
 		else:
 			try:
