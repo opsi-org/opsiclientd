@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from ipaddress import ip_address
 from pathlib import Path
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -158,6 +159,29 @@ def test_wan_vpn_clientconfig(tmp_path: Path, states: dict[str, list[bool]], exp
 		config.getFromService(service)
 		assert (config.get("event_timer", "active"), config.get("event_gui_startup{user_logged_in}", "active")) == expected
 	assert "clientconfig.*" in service.configState_getValues.call_args.kwargs["config_ids"]
+
+
+@pytest.mark.parametrize(
+	"activated, action, expected",
+	[
+		# (reboot, process_actions, use_cached_config, use_cached_products) for user logged in and no user
+		(True, "none", ((False, False, False, False), (False, False, False, False))),
+		(True, "process", ((False, True, False, True), (False, True, False, True))),
+		(True, "reboot", ((True, False, False, False), (False, True, False, True))),
+		(False, None, ((True, False, False, False), (False, True, True, True))),
+	],
+)
+def test_set_smart_cache_active_sync_completed(
+	activated: bool, action: Literal["none", "process", "reboot"] | None, expected: tuple[tuple[bool, ...], tuple[bool, ...]]
+) -> None:
+	with patch.object(config, "_config", deepcopy(config._config)):
+		config.setSmartCacheActive(activated, sync_completed_action=action)
+		for precondition, values in zip(("{cache_ready_user_logged_in}", "{cache_ready}"), expected):
+			section = f"event_sync_completed{precondition}"
+			assert (
+				tuple(config.get(section, opt) for opt in ("reboot", "process_actions", "use_cached_config", "use_cached_products"))
+				== values
+			)
 
 
 @pytest.fixture

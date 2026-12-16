@@ -1187,12 +1187,14 @@ class Config:
 				section = f"event_sync_completed{precondition}"
 				self.set(section, "reboot", False)
 				self.set(section, "process_actions", False)
+				self.set(section, "use_cached_config", False)
 				self.set(section, "use_cached_products", False)
-				if sync_completed_action == "reboot":
-					self.set(section, "reboot", True)
-				elif sync_completed_action == "process":
+				# Without a logged in user a reboot is not needed to process the actions
+				if sync_completed_action == "process" or (sync_completed_action == "reboot" and precondition == "{cache_ready}"):
 					self.set(section, "process_actions", True)
 					self.set(section, "use_cached_products", True)
+				elif sync_completed_action == "reboot":
+					self.set(section, "reboot", True)
 
 		else:
 			# Set back to default values (as defined in default config file)
@@ -1221,6 +1223,9 @@ class Config:
 
 			for precondition in ("{cache_ready_user_logged_in}", "{cache_ready}"):
 				section = f"event_sync_completed{precondition}"
-				self.set(section, "reboot", True)
-				self.set(section, "process_actions", False)
-				self.set(section, "use_cached_products", False)
+				# Without a logged in user the actions are processed, a reboot is not needed
+				no_user = precondition == "{cache_ready}"
+				self.set(section, "reboot", not no_user)
+				self.set(section, "process_actions", no_user)
+				self.set(section, "use_cached_config", no_user)
+				self.set(section, "use_cached_products", no_user)
