@@ -5,6 +5,15 @@ stages:
   - build
   - viruscheck
 
+.windows-job:
+  after_script:
+    # Stop processes started from the project directory, so they cannot lock files for later jobs on this runner
+    - |
+      Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($Env:CI_PROJECT_DIR.Replace('/', '\'), [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
+        Write-Host "Stopping leftover process $($_.Id) $($_.Path)"
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+      }
+
 test:pytest-macos:
   stage: test
   tags:
@@ -29,6 +38,7 @@ test:pytest-macos:
       - $SKIP_TESTS
 
 test:pytest-windows:
+  extends: .windows-job
   stage: test
   tags:
     - windows
@@ -227,6 +237,7 @@ build:pyinstaller-macos-arm64:
     - '[ "$CI_COMMIT_TAG" = "" ] || opsi-dev-cli -l info binary push opsiclientd_macos_arm64'
 
 build:pyinstaller-windows-x64:
+  extends: .windows-job
   stage: build
   tags:
     - windows
