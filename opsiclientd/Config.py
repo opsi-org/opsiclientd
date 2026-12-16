@@ -506,15 +506,16 @@ class Config:
 	def action_processor_architecture(self) -> Architecture:
 		"""
 		Architecture of opsi-script to use: x86, x64 or arm64.
-		"auto" and architectures that are not supported by the system are resolved to the default architecture of the system.
+		"auto" is resolved to the default architecture of the system, on macOS to the architecture of the operating system.
+		Architectures that are not supported by the system are resolved to the default architecture of the system.
 		"sysnative" is resolved to the architecture of the operating system.
 		"""
 		configured = self._config["action_processor"].get("architecture", "auto")
 		default = self.default_action_processor_architecture
 		requested: Architecture | None
-		if configured == "auto":
+		if configured == "auto" and not RUNNING_ON_MACOS:
 			return default
-		if configured == "sysnative":
+		if configured in ("auto", "sysnative"):
 			requested = self._system_architecture()
 			if not requested:
 				logger.warning("Failed to detect the architecture of the system (%s), using %s", platform.machine(), default)

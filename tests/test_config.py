@@ -184,15 +184,20 @@ def system(name: str, machine: str) -> Generator[None]:
 		("windows", "AMD64", "x86"),
 		("windows", "ARM64", "x86"),
 		("linux", "x86_64", "x64"),
-		("macos", "arm64", "x64"),
+		("macos", "arm64", "arm64"),
 		("macos", "x86_64", "x64"),
 	],
 )
 def test_opsi_script_architecture_auto(opsi_script_config: Config, name: str, machine: str, expected: str) -> None:
 	assert opsi_script_config.get("action_processor", "architecture") == "auto"
-	with system(name, machine):
+	with system(name, machine), patch.object(Config, "_running_on_apple_silicon", return_value=machine == "arm64"):
 		assert opsi_script_config.action_processor_architecture == expected
-		assert opsi_script_config.default_action_processor_architecture == expected
+		assert opsi_script_config.default_action_processor_architecture == ("x86" if name == "windows" else "x64")
+
+
+def test_opsi_script_architecture_auto_under_rosetta(opsi_script_config: Config) -> None:
+	with system("macos", "x86_64"), patch.object(Config, "_running_on_apple_silicon", return_value=True):
+		assert opsi_script_config.action_processor_architecture == "arm64"
 
 
 def test_opsi_script_architecture_arm64_under_rosetta(opsi_script_config: Config) -> None:
