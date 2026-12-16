@@ -100,6 +100,24 @@ class OpsiclientdNT(Opsiclientd):
 		except Exception as err:
 			logger.exception("Failed to suspend bitlocker: %s", err)
 
+	def resumeBitlocker(self) -> None:
+		"""Resume BitLocker protection on encrypted volumes."""
+		if sys.platform != "win32":
+			return
+		windowsVersion = sys.getwindowsversion()
+		if not ((windowsVersion.major == 6 and windowsVersion.minor >= 4) or windowsVersion.major > 6):
+			return
+		logger.notice("Resuming bitlocker protection on encrypted volumes")
+		try:
+			run_script(
+				"try { Get-BitLockerVolume -ErrorAction Stop | Where-Object { $_.EncryptionPercentage -gt 0 }"
+				" | Resume-BitLocker -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
+				interpreter="powershell",
+				timeout=20,
+			)
+		except Exception as err:
+			logger.exception("Failed to resume bitlocker: %s", err)
+
 	def rebootMachine(self, waitSeconds: int = 3) -> None:
 		if sys.platform != "win32":
 			return

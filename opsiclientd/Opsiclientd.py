@@ -437,6 +437,10 @@ class Opsiclientd(EventListener, threading.Thread):
 	def sendSAS(self) -> None:
 		raise NotImplementedError(f"Not implemented on {platform.system()}")
 
+	def resumeBitlocker(self) -> None:
+		"""Resume BitLocker protection on Windows."""
+		raise NotImplementedError(f"Not implemented on {platform.system()}")
+
 	def loginUser(self, domain: str, username: str, password: str) -> bool:
 		raise NotImplementedError(f"Not implemented on {platform.system()}")
 
@@ -590,6 +594,8 @@ class Opsiclientd(EventListener, threading.Thread):
 		self._opsiclientdRunningEventId = None
 
 		config.readConfigFile()
+		if RUNNING_ON_WINDOWS and config.get("global", "suspend_bitlocker_on_reboot"):
+			self.resumeBitlocker()
 		try:
 			state.start()
 		except Exception as err:
