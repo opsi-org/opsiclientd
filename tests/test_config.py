@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from ipaddress import ip_address
 from pathlib import Path
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -171,10 +172,10 @@ def test_wan_vpn_clientconfig(tmp_path: Path, states: dict[str, list[bool]], exp
 	],
 )
 def test_set_smart_cache_active_sync_completed(
-	activated: bool, action: str | None, expected: tuple[tuple[bool, ...], tuple[bool, ...]]
+	activated: bool, action: Literal["none", "process", "reboot"] | None, expected: tuple[tuple[bool, ...], tuple[bool, ...]]
 ) -> None:
 	with patch.object(config, "_config", deepcopy(config._config)):
-		config.setSmartCacheActive(activated, sync_completed_action=action)  # type: ignore[arg-type]
+		config.setSmartCacheActive(activated, sync_completed_action=action)
 		for precondition, values in zip(("{cache_ready_user_logged_in}", "{cache_ready}"), expected):
 			section = f"event_sync_completed{precondition}"
 			assert (
