@@ -38,6 +38,7 @@ from opsiclientd.Config import OPSI_SETUP_USER_NAME
 from opsiclientd.ControlPipe import JSONRPC20Response, JSONRPCResponse
 from opsiclientd.Opsiclientd import Opsiclientd
 from opsiclientd.utils import get_registry_value, set_registry_value
+from opsiclientd.windows.bitlocker import resume_bitlocker, suspend_bitlocker
 
 if os.name != "nt":
 	WindowsError = RuntimeError
@@ -92,11 +93,7 @@ class OpsiclientdNT(Opsiclientd):
 	def suspendBitlocker(self) -> None:
 		logger.notice("Suspending bitlocker for one reboot if active")
 		try:
-			run_script(
-				"foreach($v in Get-BitLockerVolume) {if ($v.EncryptionPercentage -gt 0) {$v | Suspend-BitLocker -RebootCount 1}}",
-				interpreter="powershell",
-				timeout=20,
-			)
+			suspend_bitlocker()
 		except Exception as err:
 			logger.exception("Failed to suspend bitlocker: %s", err)
 
@@ -109,12 +106,7 @@ class OpsiclientdNT(Opsiclientd):
 			return
 		logger.notice("Resuming bitlocker protection on encrypted volumes")
 		try:
-			run_script(
-				"try { Get-BitLockerVolume -ErrorAction Stop | Where-Object { $_.EncryptionPercentage -gt 0 }"
-				" | Resume-BitLocker -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
-				interpreter="powershell",
-				timeout=20,
-			)
+			resume_bitlocker()
 		except Exception as err:
 			logger.exception("Failed to resume bitlocker: %s", err)
 

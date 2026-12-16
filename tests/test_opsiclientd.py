@@ -43,29 +43,21 @@ def test_resume_bitlocker_runs_only_on_supported_windows(major: int, minor: int,
 	ocd = OpsiclientdNT()
 	with (
 		patch("opsiclientd.windows.opsiclientd.sys.getwindowsversion", return_value=SimpleNamespace(major=major, minor=minor)),
-		patch("opsiclientd.windows.opsiclientd.run_script") as run_script,
+		patch("opsiclientd.windows.opsiclientd.resume_bitlocker") as resume_bitlocker,
 	):
 		ocd.resumeBitlocker()
-		if supported:
-			run_script.assert_called_once_with(
-				"try { Get-BitLockerVolume -ErrorAction Stop | Where-Object { $_.EncryptionPercentage -gt 0 }"
-				" | Resume-BitLocker -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
-				interpreter="powershell",
-				timeout=20,
-			)
-		else:
-			run_script.assert_not_called()
+		assert resume_bitlocker.call_count == int(supported)
 
 
 @pytest.mark.windows
-def test_resume_bitlocker_logs_command_failure_without_raising() -> None:
+def test_resume_bitlocker_logs_failure_without_raising() -> None:
 	from opsiclientd.windows.opsiclientd import OpsiclientdNT
 
 	ocd = OpsiclientdNT()
 	error = RuntimeError("resume failed")
 	with (
 		patch("opsiclientd.windows.opsiclientd.sys.getwindowsversion", return_value=SimpleNamespace(major=10, minor=0)),
-		patch("opsiclientd.windows.opsiclientd.run_script", side_effect=error),
+		patch("opsiclientd.windows.opsiclientd.resume_bitlocker", side_effect=error),
 		patch("opsiclientd.windows.opsiclientd.logger") as logger,
 	):
 		ocd.resumeBitlocker()
