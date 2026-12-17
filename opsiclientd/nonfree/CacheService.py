@@ -249,10 +249,10 @@ class CacheService(threading.Thread):
 		assert self._productCacheService
 		return self._productCacheService.isCachingActionProducts()
 
-	def reset_fulfilled_cache_requests(self) -> None:
+	def reset_fulfilled_cache_requests(self, product_ids: Collection[str]) -> None:
 		self.initializeProductCacheService()
 		assert self._productCacheService
-		self._productCacheService.reset_fulfilled_cache_requests()
+		self._productCacheService.reset_fulfilled_cache_requests(product_ids)
 
 	def cacheProducts(
 		self,
@@ -1365,7 +1365,7 @@ class ProductCacheService(threading.Thread):
 		"""
 		Reset the requests of products that are installed in the version of the master depot (PC-PRE-REQ-3).
 
-		Errors are logged, a request that cannot be reset is reset in a later run. Returns the requests that are still pending.
+		Errors are logged, a request that cannot be reset stays pending. Returns the requests that are still pending.
 		"""
 		pending: list[ProductOnClient] = []
 		for request in requests:
@@ -1389,14 +1389,17 @@ class ProductCacheService(threading.Thread):
 				)
 			except Exception as err:
 				logger.warning("Failed to reset the pre-cache request of product '%s': %s", request.productId, err)
+				pending.append(request)
 		return pending
 
-	def reset_fulfilled_cache_requests(self) -> None:
-		"""Reset the pre-cache requests of products that were installed, e.g. after an event processed product actions."""
+	def reset_fulfilled_cache_requests(self, product_ids: Collection[str]) -> None:
+		"""Reset the pre-cache requests of the products whose actions were processed by an event, if they are fulfilled (PC-PRE-REQ-3)."""
+		if not product_ids:
+			return
 		try:
 			if not (state.get("smart_cache_active", False) and self.service_client.cache_attributes_available):
 				return
-			requests = self._get_pending_cache_requests()
+			requests = self._get_pending_cache_requests(list(product_ids))
 			if not requests:
 				return
 			product_on_depots = self.service_client.productOnDepot_getObjects(  # ty: ignore[missing-attribute]
@@ -1404,7 +1407,8 @@ class ProductCacheService(threading.Thread):
 			)
 			depot_versions = {pod.productId: (pod.productVersion, pod.packageVersion) for pod in product_on_depots}
 			pending_product_ids = {request.productId for request in self._reset_fulfilled_cache_requests(requests, depot_versions)}
-			self._set_known_pre_cache_product_ids(self._known_pre_cache_product_ids() & pending_product_ids)
+			reset_product_ids = {request.productId for request in requests} - pending_product_ids
+			self._set_known_pre_cache_product_ids(set(self._state.get("pre_cache_product_ids", [])) - reset_product_ids)
 		except Exception as err:
 			logger.warning("Failed to reset fulfilled pre-cache requests: %s", err)
 
@@ -1449,7 +1453,7 @@ class ProductCacheService(threading.Thread):
 		"""
 		Select the products with a pending pre-cache request and the installed login products that are to be cached in this run.
 
-		Fulfilled requests are reset and products with a request that are not available on the master depot are reported as failed.
+		Products with a request that are not available on the master depot are reported as failed.
 		The selected products are remembered, their cache entries are protected from trimming.
 		"""
 		if not self._pre_caching_enabled():
@@ -1469,7 +1473,7 @@ class ProductCacheService(threading.Thread):
 		requests = [
 			request for request in self._get_pending_cache_requests(include_product_ids) if request.productId not in exclude_product_ids
 		]
-		pending_product_ids = sorted(request.productId for request in self._reset_fulfilled_cache_requests(requests, depot_versions))
+		pending_product_ids = sorted(request.productId for request in requests)
 
 		product_ids: list[str] = []
 		for product_id in pending_product_ids:

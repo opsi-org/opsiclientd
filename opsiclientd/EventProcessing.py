@@ -1080,7 +1080,7 @@ class EventProcessingThread(threading.Thread):
 						new_product_ids.append(poc["productId"])
 
 					if cache_service:
-						cache_service.reset_fulfilled_cache_requests()
+						cache_service.reset_fulfilled_cache_requests(productIds)
 						cache_service.trim_product_cache(needed_products=new_product_ids + [config.action_processor_name])
 
 					logger.info("New product IDs with action request after runActions: %r", new_product_ids)

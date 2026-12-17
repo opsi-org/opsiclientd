@@ -859,6 +859,7 @@ class FakeConfigService:
 					packageVersion=package_version,
 				)
 				for product_id, (installation_status, product_version, package_version) in sorted(self.cache_requests.items())
+				if not filter.get("productId") or product_id in filter["productId"]
 			]
 		if "installationStatus" in filter:
 			return [
@@ -1165,7 +1166,7 @@ def test_pre_cache_requests_are_ignored_if_not_supported(pre_cache_environment: 
 	assert environment.service._known_pre_cache_product_ids() == set()
 
 
-def test_fulfilled_pre_cache_requests_are_reset_and_not_cached(pre_cache_environment: CacheStatusEnvironment) -> None:
+def test_fulfilled_pre_cache_requests_are_not_reset_by_caching_run(pre_cache_environment: CacheStatusEnvironment) -> None:
 	environment = pre_cache_environment
 	environment.config_service.cache_requests = {
 		"prod1": ("installed", "1.0", "1"),
@@ -1176,10 +1177,11 @@ def test_fulfilled_pre_cache_requests_are_reset_and_not_cached(pre_cache_environ
 
 	environment.cache_products()
 
-	assert cached_product_ids(environment) == {"prod2", "prod3"}
-	assert environment.config_service.cache_requests.keys() == {"prod2", "prod3"}
-	assert [poc.productId for poc in environment.config_service.updates if poc.cacheRequest == "none"] == ["prod1"]
-	assert environment.service._known_pre_cache_product_ids() == {"prod2", "prod3"}
+	# An installed product can be requested to be cached again, the request is only reset after its actions were processed
+	assert cached_product_ids(environment) == {"prod1", "prod2", "prod3"}
+	assert environment.config_service.cache_requests.keys() == {"prod1", "prod2", "prod3"}
+	assert [poc for poc in environment.config_service.updates if poc.cacheRequest is not None] == []
+	assert environment.service._known_pre_cache_product_ids() == {"prod1", "prod2", "prod3"}
 	# Without action products the result of the run does not change
 	assert environment.service.getState()["products_cached"] is False
 
@@ -1340,15 +1342,28 @@ def test_pre_cache_entries_are_protected_from_trimming_and_deleted_last(pre_cach
 def test_reset_fulfilled_cache_requests_after_actions(pre_cache_environment: CacheStatusEnvironment) -> None:
 	environment = pre_cache_environment
 	service = environment.service
-	environment.config_service.cache_requests = {"prod1": ("not_installed", None, None), "prod2": ("not_installed", None, None)}
+	environment.config_service.cache_requests = {
+		"prod1": ("not_installed", None, None),
+		"prod2": ("not_installed", None, None),
+		"prod3": ("not_installed", None, None),
+	}
+	environment.write_depot_product("prod3", b"prod3")
 	environment.cache_products()
-	assert service._known_pre_cache_product_ids() == {"prod1", "prod2"}
+	assert service._known_pre_cache_product_ids() == {"prod1", "prod2", "prod3"}
 
+	# The requests of prod2 and prod3 are fulfilled, but only prod1 and prod2 were processed by the event
 	environment.config_service.cache_requests["prod1"] = ("installed", "1.0", "1")
-	service.reset_fulfilled_cache_requests()
+	environment.config_service.cache_requests["prod2"] = ("installed", "1.0", "1")
+	environment.config_service.cache_requests["prod3"] = ("installed", "1.0", "1")
+	service.reset_fulfilled_cache_requests(["prod1", "prod2"])
 
-	assert environment.config_service.cache_requests.keys() == {"prod2"}
-	assert service._known_pre_cache_product_ids() == {"prod2"}
+	assert environment.config_service.cache_requests.keys() == {"prod3"}
+	assert service._known_pre_cache_product_ids() == {"prod3"}
+
+	# The request of a product that was not processed stays, also if it is requested again after it was reset
+	environment.config_service.cache_requests["prod1"] = ("installed", "1.0", "1")
+	service.reset_fulfilled_cache_requests(["prod2"])
+	assert environment.config_service.cache_requests.keys() == {"prod1", "prod3"}
 
 
 def test_known_pre_cache_products_survive_restart(pre_cache_environment: CacheStatusEnvironment) -> None:
