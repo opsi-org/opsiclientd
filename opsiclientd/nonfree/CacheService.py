@@ -1731,14 +1731,26 @@ class ProductCacheService(threading.Thread):
 		if self._cache_status_supported:
 			self._report_cache_status(product_id, CacheStatusValue.CACHING, version=version)
 
+	def _has_complete_cache_entry(self, product_id: str) -> bool:
+		metadata = self._state["cached_products"].get(product_id)
+		return bool(
+			metadata and metadata.get("completed") and not metadata.get("failure") and (self._product_cache_dir / product_id).is_dir()
+		)
+
 	def _reset_cache_status(self, wanted_product_ids: Collection[str]) -> None:
 		"""
 		Reset the reported caching state of all products that are no longer to be cached.
 
+		A product that is reported as cached keeps this state as long as its complete cache entry exists (PC-STAT-4).
 		Errors are logged, they must not prevent the caching of products.
 		"""
 		with self._cache_status_lock:
-			unwanted_product_ids = [product_id for product_id in self._reported_cache_status if product_id not in wanted_product_ids]
+			unwanted_product_ids = [
+				product_id
+				for product_id, reported in self._reported_cache_status.items()
+				if product_id not in wanted_product_ids
+				and not (reported.status == CacheStatusValue.CACHED and self._has_complete_cache_entry(product_id))
+			]
 		for product_id in unwanted_product_ids:
 			try:
 				self._report_cache_status(product_id, CacheStatusValue.NONE)

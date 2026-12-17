@@ -10,6 +10,7 @@ test_control_pipe
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from collections.abc import Generator, Iterator
@@ -1028,22 +1029,39 @@ def test_cache_status_reports_failure_and_clears_info_when_caching_succeeds_agai
 	assert environment.config_service.status("prod1") == ("cached", "1.0-1", "")
 
 
-def test_cache_status_is_reset_for_products_that_are_no_longer_to_be_cached(cache_status_environment: CacheStatusEnvironment) -> None:
+def test_cache_status_cached_is_kept_for_products_that_are_no_longer_to_be_cached(cache_status_environment: CacheStatusEnvironment) -> None:
 	environment = cache_status_environment
 	environment.cache_products("prod1", "prod2")
 	assert environment.config_service.status("prod2")[0] == "cached"
 
 	environment.cache_products("prod1")
 
-	assert environment.config_service.reported("prod2") == [("none", None)]
-	assert environment.config_service.status("prod2")[0] == "none"
-	assert environment.config_service.status("prod1")[0] == "cached"
+	assert environment.config_service.reported("prod2") == []
+	assert environment.config_service.status("prod2") == ("cached", "1.0-1", "")
 
 	# Nothing to cache at all
 	environment.cache_products()
 
+	assert environment.config_service.updates == []
+	assert environment.config_service.status("prod1")[0] == "cached"
+	assert environment.config_service.status("opsi-script")[0] == "cached"
+
+
+def test_cache_status_is_reset_for_products_without_complete_cache_entry_that_are_no_longer_to_be_cached(
+	cache_status_environment: CacheStatusEnvironment,
+) -> None:
+	environment = cache_status_environment
+	environment.cache_products("prod1", "prod2")
+	environment.config_service.cache_attributes["prod1"].update({"cacheStatus": "failed", "cacheInfo": "download failed"})
+	shutil.rmtree(environment.service._product_cache_dir / "prod2")
+
+	environment.cache_products()
+
+	assert environment.config_service.reported("prod1") == [("none", None)]
+	assert environment.config_service.reported("prod2") == [("none", None)]
 	assert environment.config_service.status("prod1")[0] == "none"
-	assert environment.config_service.status("opsi-script")[0] == "none"
+	assert environment.config_service.status("prod2")[0] == "none"
+	assert environment.config_service.status("opsi-script")[0] == "cached"
 
 
 def test_cache_status_is_reset_when_cache_entries_are_deleted(cache_status_environment: CacheStatusEnvironment) -> None:
