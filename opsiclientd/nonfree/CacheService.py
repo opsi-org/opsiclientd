@@ -1538,15 +1538,19 @@ class ProductCacheService(threading.Thread):
 					productIds.append(productOnClient.productId)
 
 			productIds += add_products_from_setup_after_install(productIds, self.service_client)
-
 			masterDepotId = config.get("depot_server", "master_depot_id")
-			if productIds or self._pre_caching_enabled():
+			preChachingEnabled = self._pre_caching_enabled()
+
+			if productIds or preChachingEnabled:
+				logger.info("Caching run started with productIds: %s, preCachingEnabled: %s", productIds, preChachingEnabled)
 				# Get all productOnDepots!
 				productOnDepots = self.service_client.productOnDepot_getObjects(depotId=masterDepotId)  # ty: ignore[missing-attribute]
 				productOnDepotIds = [productOnDepot.productId for productOnDepot in productOnDepots]
 				logger.debug("Product ids on depot %s: %s", masterDepotId, productOnDepotIds)
 				pre_cache_product_ids = self._select_pre_cache_products(includeProductIds, excludeProductIds, productOnDepots)
+				logger.info("Selected pre-cache product ids: %s", pre_cache_product_ids)
 			else:
+				logger.info("No products to cache and preCaching is disabled.")
 				self._set_known_pre_cache_product_ids(())
 
 			if not productIds:
