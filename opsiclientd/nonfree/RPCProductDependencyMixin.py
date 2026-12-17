@@ -57,7 +57,7 @@ class ActionGroup:
 	dependencies: dict[str, list[ProductDependency]] = field(default_factory=dict)
 	sort_log: list[str] = field(default_factory=list)
 
-	def sort(self) -> None:
+	def sort(self, ordering: dict[str, list[tuple[str, str]]]) -> None:
 		logger.debug("Sort actions by priority and productId")
 		self.actions.sort(key=lambda a: (a.priority * -1, a.product_id))
 		prods = [f"{a.product_id}({a.priority})" for a in self.actions]
@@ -71,34 +71,27 @@ class ActionGroup:
 			run_number += 1
 			actions = self.actions.copy()
 			for action in actions:
-				for dependency in self.dependencies.get(action.product_id, []):
-					if dependency.requirementType not in ("before", "after"):
-						continue
-
+				for required_id, requirement_type in ordering.get(action.product_id, []):
 					pos_prd = -1
 					pos_req = -1
 					for idx, act in enumerate(self.actions):
 						if act.product_id == action.product_id:
 							pos_prd = idx
-						elif act.product_id == dependency.requiredProductId:
+						elif act.product_id == required_id:
 							pos_req = idx
 						if pos_prd > -1 and pos_req > -1:
 							break
 
-					if dependency.requirementType == "before":
+					if pos_req == -1:
+						continue
+					if requirement_type == "before":
 						if pos_req > pos_prd:
-							log = (
-								f"Sort run #{run_number}: Moving {dependency.requiredProductId!r} ({pos_req}) "
-								f"before {action.product_id!r} ({pos_prd})"
-							)
+							log = f"Sort run #{run_number}: Moving {required_id!r} ({pos_req}) before {action.product_id!r} ({pos_prd})"
 							logger.debug(log)
 							self.sort_log.append(log)
 							self.actions.insert(pos_prd, self.actions.pop(pos_req))
-					elif dependency.requirementType == "after" and pos_req < pos_prd:
-						log = (
-							f"Sort run #{run_number}: Moving {dependency.requiredProductId!r} ({pos_req}) "
-							f"after {action.product_id!r} ({pos_prd})"
-						)
+					elif requirement_type == "after" and pos_req < pos_prd:
+						log = f"Sort run #{run_number}: Moving {required_id!r} ({pos_req}) after {action.product_id!r} ({pos_prd})"
 						logger.debug(log)
 						self.sort_log.append(log)
 						# Do not insert at pos_prd + 1, because pos_req < pos_prd and pop(pos_req)!
@@ -126,6 +119,10 @@ class Action:
 	action: str
 	priority: int = 0
 	product_on_client: ProductOnClient | None = None
+
+	def __post_init__(self) -> None:
+		if self.action == "uninstall":
+			self.priority = -self.priority
 
 	def get_product_on_client(self, client_id: str) -> ProductOnClient:
 		product_on_client = (
@@ -241,6 +238,8 @@ class RPCProductDependencyMixin(Protocol):
 			unsorted_actions: dict[str, list[Action]] = field(default_factory=lambda: defaultdict(list))
 			product_id_groups: list[set[str]] = field(default_factory=list)
 			dependencies: dict[str, list[ProductDependency]] = field(default_factory=lambda: defaultdict(list))
+			ordering: dict[str, list[tuple[str, str]]] = field(default_factory=lambda: defaultdict(list))
+			uninstall_variants: dict[str, str] = field(default_factory=dict)
 
 			def process_dependencies(
 				self,
@@ -267,19 +266,37 @@ class RPCProductDependencyMixin(Protocol):
 					product_version=product.productVersion,
 					package_version=product.packageVersion,
 				):
-					if dependency.productAction != action.action or dependency.requiredProductId in dependency_path:
+					if dependency.productAction != action.action:
 						continue
 
 					logger.debug("Dependency found: %r", dependency)
+					required_id = dependency.requiredProductId
+					needs_installed = (
+						not dependency.requiredAction
+						and dependency.requiredInstallationStatus == "installed"
+						and dependency.requirementType == "before"
+					)
+					if needs_installed and required_id in self.uninstall_variants:
+						base = get_product_on_client(required_id, action.product_type, self.client_id)
+						variant_id = self.uninstall_variants[required_id]
+						variant = product_on_depot_cache[(self.depot_id, variant_id)]
+						if (
+							base.actionRequest in (None, "none")
+							and dependency.requiredProductVersion in (None, "", variant.productVersion)
+							and dependency.requiredPackageVersion in (None, "", variant.packageVersion)
+						):
+							required_id = variant_id
+					if required_id in dependency_path:
+						continue
 					try:
 						dep_product_on_depot = get_product_on_depot(
 							depot_id=self.depot_id,
-							product_id=dependency.requiredProductId,
+							product_id=required_id,
 							product_version=dependency.requiredProductVersion,
 							package_version=dependency.requiredPackageVersion,
 						)
 						dep_product = get_product(
-							product_id=dependency.requiredProductId,
+							product_id=required_id,
 							product_version=dep_product_on_depot.productVersion,
 							package_version=dep_product_on_depot.packageVersion,
 						)
@@ -290,10 +307,21 @@ class RPCProductDependencyMixin(Protocol):
 						continue
 
 					dep_poc = get_product_on_client(product_id=dep_product.id, product_type=dep_product.getType(), client_id=client_id)
+					fulfilled = (
+						not dependency.requiredAction
+						and dependency.requiredInstallationStatus == dep_poc.installationStatus
+						and (not dep_poc.productVersion or dependency.requiredProductVersion in (None, "", dep_poc.productVersion))
+						and (not dep_poc.packageVersion or dependency.requiredPackageVersion in (None, "", dep_poc.packageVersion))
+					)
 
 					if dependency.requirementType and dependency not in self.dependencies[product.id]:
 						# Only "hard" requirements should affect action order
 						self.dependencies[product.id].append(dependency)
+						requirement_type = dependency.requirementType
+						if needs_installed and fulfilled and dep_poc.actionRequest == "uninstall":
+							# Keep the prerequisite installed until the dependent action has finished.
+							requirement_type = "after"
+						self.ordering[product.id].append((required_id, requirement_type))
 						group_idx = set()
 						for product_id in action.product_id, dep_product.id:
 							for idx, product_group in enumerate(self.product_id_groups):
@@ -310,23 +338,10 @@ class RPCProductDependencyMixin(Protocol):
 							self.product_id_groups[gidx[0]].add(action.product_id)
 							self.product_id_groups[gidx[0]].add(dep_product.id)
 
+					if fulfilled:
+						continue
 					required_action = dependency.requiredAction
 					if not required_action:
-						if (
-							dependency.requiredInstallationStatus == dep_poc.installationStatus
-							and (
-								not dependency.requiredProductVersion
-								or not dep_poc.productVersion
-								or dependency.requiredProductVersion == dep_poc.productVersion
-							)
-							and (
-								not dependency.requiredPackageVersion
-								or not dep_poc.packageVersion
-								or dependency.requiredPackageVersion == dep_poc.packageVersion
-							)
-						):
-							# Fulfilled
-							continue
 						if dependency.requiredInstallationStatus == "installed":
 							required_action = "setup"
 						elif dependency.requiredInstallationStatus == "not_installed":
@@ -359,6 +374,15 @@ class RPCProductDependencyMixin(Protocol):
 				logger.debug("Add ProductOnClients to unsorted actions")
 				for poc in product_on_clients:
 					self.add_product_on_client(poc)
+				for poc in sorted(product_on_clients, key=lambda poc: poc.productId):
+					base_id, separator, _ = poc.productId.partition("--")
+					if (
+						separator
+						and poc.productId in self.unsorted_actions
+						and poc.actionRequest == "uninstall"
+						and poc.installationStatus == "installed"
+					):
+						self.uninstall_variants.setdefault(base_id, poc.productId)
 
 				logger.debug("Add dependent actions to unsorted actions")
 				for actions in list(self.unsorted_actions.values()):
@@ -393,7 +417,7 @@ class RPCProductDependencyMixin(Protocol):
 							dependencies = self.dependencies.get(actions[0].product_id)
 							if dependencies:
 								group.dependencies[actions[0].product_id] = dependencies
-					group.sort()
+					group.sort(self.ordering)
 					self.groups.append(group)
 
 				logger.debug("Add remaining independent actions")

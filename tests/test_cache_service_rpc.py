@@ -225,6 +225,52 @@ def test_set_product_action_request_with_dependencies(env: RPCEnvironment) -> No
 	assert [poc["productId"] for g in groups for poc in g.product_on_clients] == ["other-prod", "my_prod"]
 
 
+@pytest.mark.parametrize("with_base", [False, True])
+@pytest.mark.parametrize("explorer_priority,manager_priority", [(-15, 10), (15, -10)])
+def test_cached_rfc_uninstall_order(env: RPCEnvironment, with_base: bool, explorer_priority: int, manager_priority: int) -> None:
+	rpc = env.rpc
+	explorer = "ims-explorer--rfc182642"
+	manager = "ibm-installation-manager--rfc182642"
+	products = [(manager, manager_priority), (explorer, explorer_priority)]
+	if with_base:
+		products.extend([("ibm-installation-manager", manager_priority), ("ims-explorer", explorer_priority)])
+	for product_id, priority in products:
+		rpc.product_insertObject(
+			LocalbootProduct(
+				id=product_id, productVersion="1", packageVersion="1", priority=priority, uninstallScript="uninstall.opsiscript"
+			)
+		)
+		rpc.productOnDepot_insertObject(
+			ProductOnDepot(productId=product_id, productType="localboot", depotId=DEPOT_ID, productVersion="1", packageVersion="1")
+		)
+		rpc.productOnClient_insertObject(
+			ProductOnClient(
+				productId=product_id,
+				productType="localboot",
+				clientId=CLIENT1_ID,
+				installationStatus="installed",
+				actionRequest="uninstall" if product_id in (manager, explorer) else "none",
+			)
+		)
+	rpc.productDependency_insertObject(
+		ProductDependency(
+			productId=explorer,
+			productVersion="1",
+			packageVersion="1",
+			productAction="uninstall",
+			requiredProductId="ibm-installation-manager",
+			requiredInstallationStatus="installed",
+			requirementType="before",
+		)
+	)
+	sequence = rpc.productOnClient_getObjectsWithSequence(clientId=CLIENT1_ID, actionRequest="uninstall")
+	assert [(poc.productId, poc.actionSequence) for poc in sequence] == [(explorer, 0), (manager, 1)]
+	groups = rpc.productOnClient_getActionGroups(CLIENT1_ID)
+	group = next(g for g in groups if explorer in g.priorities)
+	assert group.priorities == {explorer: -explorer_priority, manager: -manager_priority}
+	assert group.dependencies[explorer][0]["requiredProductId"] == "ibm-installation-manager"
+
+
 def test_product_ordering(env: RPCEnvironment) -> None:
 	rpc = env.rpc
 	set_setup_scripts(rpc)
