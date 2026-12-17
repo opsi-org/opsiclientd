@@ -1315,15 +1315,30 @@ class ProductCacheService(threading.Thread):
 		"""Pre-cache requests are handled in SmartCache mode if the config server supports the cache attributes (PC-PRE-ACT-1)."""
 		return bool(state.get("smart_cache_active", False)) and self._cache_status_supported
 
+	def _known_login_cache_product_ids(self) -> set[str]:
+		return set(self._state.get("login_cache_product_ids", []))
+
 	def _known_pre_cache_product_ids(self) -> set[str]:
-		"""The products with a pending pre-cache request as of the last caching run, available without a connection to the server."""
-		return set(self._state.get("pre_cache_product_ids", []))
+		"""
+		The products handled as pre-cache products as of the last caching run, available without a connection to the server.
+
+		These are the products with a pending pre-cache request and the installed login products (PC-LOGIN-CACHE-2).
+		"""
+		return set(self._state.get("pre_cache_product_ids", [])) | self._known_login_cache_product_ids()
+
+	def _set_known_product_ids(self, key: str, product_ids: Iterable[str]) -> None:
+		sorted_product_ids = sorted(set(product_ids))
+		if self._state.get(key, []) != sorted_product_ids:
+			self._state[key] = sorted_product_ids
+			state.set("product_cache_service", self._state)
 
 	def _set_known_pre_cache_product_ids(self, product_ids: Iterable[str]) -> None:
-		sorted_product_ids = sorted(set(product_ids))
-		if self._state.get("pre_cache_product_ids", []) != sorted_product_ids:
-			self._state["pre_cache_product_ids"] = sorted_product_ids
-			state.set("product_cache_service", self._state)
+		"""Remember the products with a pending pre-cache request."""
+		self._set_known_product_ids("pre_cache_product_ids", product_ids)
+
+	def _set_known_login_cache_product_ids(self, product_ids: Iterable[str]) -> None:
+		"""Remember the installed login products."""
+		self._set_known_product_ids("login_cache_product_ids", product_ids)
 
 	def _get_mshotfix_package(self, product_on_depot_ids: Collection[str]) -> str | None:
 		"""Determine the mshotfix package for the system, if it is available on the depot."""
@@ -1393,20 +1408,64 @@ class ProductCacheService(threading.Thread):
 		except Exception as err:
 			logger.warning("Failed to reset fulfilled pre-cache requests: %s", err)
 
+	def _get_installed_login_product_ids(
+		self, include_product_ids: list[str], exclude_product_ids: list[str], depot_versions: dict[str, tuple[str, str]]
+	) -> list[str]:
+		"""
+		Get the login products that are installed on the client and available on the master depot (PC-LOGIN-CACHE-1).
+
+		The version on the master depot is cached, not the installed version.
+		"""
+		login_product_ids = sorted(
+			{
+				product.id
+				for product in self.service_client.product_getObjects(  # ty: ignore[missing-attribute]
+					attributes=["id", "productVersion", "packageVersion", "userLoginScript"],
+					type="LocalbootProduct",
+					userLoginScript="*.*",
+				)
+				if product.userLoginScript
+				and depot_versions.get(product.id) == (product.productVersion, product.packageVersion)
+				and product.id not in exclude_product_ids
+				and (not include_product_ids or product.id in include_product_ids)
+			}
+		)
+		if not login_product_ids:
+			return []
+		return sorted(
+			poc.productId
+			for poc in self.service_client.productOnClient_getObjects(  # ty: ignore[missing-attribute]
+				attributes=["productId"],
+				productType="LocalbootProduct",
+				clientId=config.get("global", "host_id"),
+				installationStatus="installed",
+				productId=login_product_ids,
+			)
+		)
+
 	def _select_pre_cache_products(
 		self, include_product_ids: list[str], exclude_product_ids: list[str], product_on_depots: Iterable[ProductOnDepot]
 	) -> list[str]:
 		"""
-		Select the products with a pending pre-cache request that are to be cached in this run.
+		Select the products with a pending pre-cache request and the installed login products that are to be cached in this run.
 
-		Fulfilled requests are reset and products that are not available on the master depot are reported as failed.
-		The products with a pending request are remembered, their cache entries are protected from trimming.
+		Fulfilled requests are reset and products with a request that are not available on the master depot are reported as failed.
+		The selected products are remembered, their cache entries are protected from trimming.
 		"""
 		if not self._pre_caching_enabled():
 			self._set_known_pre_cache_product_ids(())
+			self._set_known_login_cache_product_ids(())
 			return []
 
 		depot_versions = {pod.productId: (pod.productVersion, pod.packageVersion) for pod in product_on_depots}
+		try:
+			login_product_ids = self._get_installed_login_product_ids(include_product_ids, exclude_product_ids, depot_versions)
+			self._set_known_login_cache_product_ids(login_product_ids)
+		except Exception as err:
+			logger.warning("Failed to determine the installed login products: %s", err)
+			login_product_ids = [product_id for product_id in self._known_login_cache_product_ids() if product_id in depot_versions]
+		logger.info("Installed login products to cache: %s", login_product_ids)
+
 		requests = [
 			request for request in self._get_pending_cache_requests(include_product_ids) if request.productId not in exclude_product_ids
 		]
@@ -1429,7 +1488,7 @@ class ProductCacheService(threading.Thread):
 				pending_product_ids.append(mshotfix_package)
 
 		self._set_known_pre_cache_product_ids(pending_product_ids)
-		return product_ids
+		return [*product_ids, *(product_id for product_id in login_product_ids if product_id not in product_ids)]
 
 	def _cache_pre_cache_products(self, product_ids: list[str], needed_products: list[str]) -> bool:
 		"""
@@ -1552,6 +1611,7 @@ class ProductCacheService(threading.Thread):
 			else:
 				logger.info("No products to cache and preCaching is disabled.")
 				self._set_known_pre_cache_product_ids(())
+				self._set_known_login_cache_product_ids(())
 
 			if not productIds:
 				logger.notice("No product action request set => no products to cache")

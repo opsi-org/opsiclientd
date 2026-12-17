@@ -827,6 +827,9 @@ class FakeConfigService:
 		self.cache_attributes: dict[str, dict[str, Any]] = {}
 		# Pending pre-cache requests: installation status, product version and package version of the client
 		self.cache_requests: dict[str, tuple[str, str | None, str | None]] = {}
+		# Products with a user login script and products that are installed on the client
+		self.login_product_ids: set[str] = set()
+		self.installed_product_ids: set[str] = set()
 		self.updates: list[ProductOnClient] = []
 		self.package_version = "1"
 
@@ -857,6 +860,12 @@ class FakeConfigService:
 				)
 				for product_id, (installation_status, product_version, package_version) in sorted(self.cache_requests.items())
 			]
+		if "installationStatus" in filter:
+			return [
+				ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=CLIENT_ID, installationStatus="installed")
+				for product_id in sorted(self.installed_product_ids)
+				if product_id in filter["productId"]
+			]
 		if "cacheStatus" in filter:
 			return [
 				ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=CLIENT_ID, **values)
@@ -883,6 +892,17 @@ class FakeConfigService:
 		]
 
 	def product_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Product]:
+		if "userLoginScript" in filter:
+			return [
+				LocalbootProduct(
+					id=product_id,
+					productVersion="1.0",
+					packageVersion=self.package_version,
+					name=product_id,
+					userLoginScript="login.opsiscript",
+				)
+				for product_id in sorted(self.login_product_ids)
+			]
 		return [LocalbootProduct(id=filter["id"], productVersion="1.0", packageVersion=self.package_version, name=filter["id"])]
 
 	def host_getObjects(self, attributes: list[str] | None = None, **filter: Any) -> list[Host]:
@@ -1339,6 +1359,75 @@ def test_known_pre_cache_products_survive_restart(pre_cache_environment: CacheSt
 	restarted = ProductCacheService(opsiclientd=None)  # ty: ignore[invalid-argument-type]
 
 	assert restarted._known_pre_cache_product_ids() == {"prod2"}
+
+
+def test_installed_login_products_are_cached_without_request(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	service = environment.service
+	environment.write_depot_product("prod3", b"prod3")
+	environment.config_service.login_product_ids = {"prod1", "prod2"}
+	environment.config_service.installed_product_ids = {"prod1", "prod3"}
+
+	environment.cache_products()
+
+	# Only prod1 is a login product that is installed, prod3 has no login script and prod2 is not installed
+	assert cached_product_ids(environment) == {"prod1"}
+	assert environment.config_service.status("prod1") == ("cached", "1.0-1", "")
+	assert service._known_pre_cache_product_ids() == {"prod1"}
+	assert all(poc.actionProgress is None and poc.actionResult is None for poc in environment.config_service.updates)
+
+	# The entry is protected from trimming, the status stays cached and the product is not downloaded again
+	service._product_cache_target_size = 0
+	service.trimProductCache()
+	assert cached_product_ids(environment) == {"prod1"}
+	environment.cache_products()
+	assert environment.config_service.updates == []
+
+	# After a restart the product is protected without a connection to the config server
+	assert ProductCacheService(opsiclientd=None)._known_pre_cache_product_ids() == {"prod1"}  # ty: ignore[invalid-argument-type]
+
+	# The product is no longer protected if it is not installed anymore
+	environment.config_service.installed_product_ids = set()
+	environment.cache_products()
+	assert service._known_pre_cache_product_ids() == set()
+
+
+def test_installed_login_products_are_not_cached_if_not_supported(pre_cache_environment: CacheStatusEnvironment) -> None:
+	environment = pre_cache_environment
+	environment.config_service.login_product_ids = {"prod1"}
+	environment.config_service.installed_product_ids = {"prod1"}
+	environment.cache_products()
+	assert cached_product_ids(environment) == {"prod1"}
+
+	State().set("smart_cache_active", False)
+	environment.cache_products()
+
+	assert environment.service._known_pre_cache_product_ids() == set()
+	environment.config_service.cache_attributes_available = False
+	State().set("smart_cache_active", True)
+	environment.config_service.login_product_ids = {"prod2"}
+	environment.config_service.installed_product_ids = {"prod2"}
+	environment.cache_products()
+	assert "prod2" not in cached_product_ids(environment)
+
+
+def test_failure_to_determine_installed_login_products_does_not_affect_action_products(
+	pre_cache_environment: CacheStatusEnvironment,
+) -> None:
+	environment = pre_cache_environment
+
+	product_get_objects = FakeConfigService.product_getObjects
+
+	def failing_product_get_objects(self: FakeConfigService, attributes: list[str] | None = None, **filter: Any) -> list[Product]:
+		if "userLoginScript" in filter:
+			raise RuntimeError("no connection")
+		return product_get_objects(self, attributes, **filter)
+
+	with patch.object(FakeConfigService, "product_getObjects", failing_product_get_objects):
+		environment.cache_products("prod1")
+
+	assert cached_product_ids(environment) == {"opsi-script", "prod1"}
+	assert environment.service.last_errors == []
 
 
 @contextmanager
